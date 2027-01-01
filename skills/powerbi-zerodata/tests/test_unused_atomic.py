@@ -679,7 +679,7 @@ class UnusedFilterPathTests(unittest.TestCase):
         return {"visual": {"visualType": "card", "query": {"queryState": {"Values": {
             "projections": projections}}}}}
 
-    def _build(self, tables, rels="", used=(), *, refs=None, extra=None):
+    def _build(self, tables, rels="", used=(), *, refs=None, extra=None, build_graph=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = tmp.name
@@ -706,7 +706,7 @@ class UnusedFilterPathTests(unittest.TestCase):
         _write(os.path.join(page, "visuals", "v1", "visual.json"), json.dumps(self._visual(used)))
         if extra is not None:
             extra(ws, project)
-        return ws, project, usage.build(ws, project)
+        return ws, project, usage.build(ws, project) if build_graph else None
 
     def _path(self, project, *parts):
         return os.path.join(project.mirror_model, "definition", *parts)
@@ -842,7 +842,7 @@ class UnusedFilterPathTests(unittest.TestCase):
         self._assert_s1_full(graph)
 
     def test_s1_remove_and_restore(self):
-        ws, project, _graph = self._build(*self._s1())
+        ws, project, _graph = self._build(*self._s1(), build_graph=False)
         dry = unused.remove(ws, project, dry_run=True)
         self.assertEqual(dry["result"], "DRY_RUN")
         self.assertEqual(set(dry["removed"]), {"table Orphan", "column Bridge[Note]"})
@@ -867,7 +867,7 @@ class UnusedFilterPathTests(unittest.TestCase):
         self.assertEqual(_bytes(project.mirror_model), snap)
 
     def test_s1_payload_free_remove(self):
-        ws, project, _graph = self._build(*self._s1(bridge_columns=("BAKey", "BGKey")))
+        ws, project, _graph = self._build(*self._s1(bridge_columns=("BAKey", "BGKey")), build_graph=False)
         snap = _bytes(project.mirror_model)
         out = unused.remove(ws, project)
         self.assertEqual(set(out["removed"]), {"table Orphan"})
@@ -1387,7 +1387,7 @@ class UnusedLoadedQueryTests(unittest.TestCase):
         return {"visual": {"visualType": "card", "query": {"queryState": {"Values": {
             "projections": projections}}}}}
 
-    def _build(self, tables, expressions=None, used=(("Sales", "Keep"),)):
+    def _build(self, tables, expressions=None, used=(("Sales", "Keep"),), *, build_graph=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = tmp.name
@@ -1411,7 +1411,7 @@ class UnusedLoadedQueryTests(unittest.TestCase):
         page = os.path.join(report, "definition", "pages", "p1")
         _write(os.path.join(page, "page.json"), json.dumps({"name": "p1", "displayName": "Synthetic"}))
         _write(os.path.join(page, "visuals", "v1", "visual.json"), json.dumps(self._visual(used)))
-        return ws, project, usage.build(ws, project)
+        return ws, project, usage.build(ws, project) if build_graph else None
 
     def _tk(self, name):
         return usage.key("table", "", name)
@@ -1480,7 +1480,7 @@ class UnusedLoadedQueryTests(unittest.TestCase):
         self.assertEqual(graph.state[self._tk("Orphan")], "unused")
         out = unused.remove(ws, project, only=["m_query"])
         self.assertIn("m_query Standalone", out["removed"])
-        ws2, project2, _g2 = self._build(tables, expressions)
+        ws2, project2, _g2 = self._build(tables, expressions, build_graph=False)
         out2 = unused.remove(ws2, project2, only=["table"])
         self.assertIn("table Orphan", out2["removed"])
 
@@ -1523,11 +1523,11 @@ class UnusedLoadedQueryTests(unittest.TestCase):
 
     def test_s9_dry_run_and_actual_removal_agree(self):
         tables, expressions = self._main()
-        wsA, projectA, _graphA = self._build(tables, expressions)
+        wsA, projectA, _graphA = self._build(tables, expressions, build_graph=False)
         dry = unused.remove(wsA, projectA, only=["table"], dry_run=True)
         self.assertEqual(dry["result"], "DRY_RUN")
         self.assertEqual(dry["removed"], ["table Orphan"])
-        wsB, projectB, _graphB = self._build(tables, expressions)
+        wsB, projectB, _graphB = self._build(tables, expressions, build_graph=False)
         before = _bytes(wsB.mirror)
         out = unused.remove(wsB, projectB, only=["table"])
         self.assertEqual(out["removed"], ["table Orphan"])
@@ -1537,7 +1537,7 @@ class UnusedLoadedQueryTests(unittest.TestCase):
         self.assertEqual(restored["result"], "RESTORED")
         after = {p: b for p, b in _bytes(wsB.mirror).items() if ".pbz-trash" not in p.split(os.sep)}
         self.assertEqual(after, before)
-        wsC, projectC, _graphC = self._build(tables, expressions)
+        wsC, projectC, _graphC = self._build(tables, expressions, build_graph=False)
         outq = unused.remove(wsC, projectC, only=["m_query"])
         self.assertEqual(outq["removed"], ["m_query Standalone"])
 
@@ -1554,7 +1554,7 @@ class UnusedLoadedQueryTests(unittest.TestCase):
     def test_s11_resolver_isolation(self):
         from pbz import deps, tmdl
         tables, expressions = self._main()
-        ws, project, _graph = self._build(tables, expressions)
+        ws, project, _graph = self._build(tables, expressions, build_graph=False)
         mdef = os.path.join(project.mirror_model, "definition")
         model = tmdl.load_model(mdef)
         g = usage.Graph()
@@ -2025,6 +2025,29 @@ class UnusedImpactReuseTests(unittest.TestCase):
         summary["T"]["columns"] = columns[:3]
         results = self.report([("T", "C"), ("T", "Missing")], summary)
         self.assertEqual(results[1]["impact"], {"distinct": "unknown", "rows": "rows"})
+
+class T310T079WitnessTests(unittest.TestCase):
+    def test_build_graph_can_be_skipped(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        helpers = [node for node in ast.walk(tree)
+                   if isinstance(node, ast.FunctionDef) and node.name == "_build"]
+        self.assertEqual(len(helpers), 2)
+        for helper in helpers:
+            args = helper.args
+            self.assertIn("build_graph", {
+                arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs
+            }, f"_build at line {helper.lineno}")
+        skips = sum(
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func).split(".")[-1] == "_build"
+            and any(kw.arg == "build_graph" and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is False for kw in node.keywords)
+            for node in ast.walk(tree)
+        )
+        self.assertGreaterEqual(skips, 7)
+
 
 if __name__ == "__main__":
     unittest.main()

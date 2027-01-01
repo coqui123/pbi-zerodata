@@ -1101,6 +1101,16 @@ class IndexPortabilityTests(unittest.TestCase):
 
 
 class TypedSensitivityTests(unittest.TestCase):
+    _m2_pull_cache = {}
+
+    @classmethod
+    def setUpClass(cls):
+        cls._m2_pull_cache = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._m2_pull_cache.clear()
+
     _m2_page_path = Path("Mini.Report/definition/pages/p1/page.json")
     _m2_visual_path = _m2_page_path.parent / "visuals/v1/visual.json"
     _m2_definition = Path("Mini.SemanticModel/definition")
@@ -1164,7 +1174,7 @@ class TypedSensitivityTests(unittest.TestCase):
             sites.append((column, literal["Literal"]["Value"]))
         return sites
 
-    def _m2_workspace(self, root, private, policy):
+    def _m2_table(self):
         columns = {
             "SecretDate": "dateTime", "SecretStamp": "dateTime", "SecretFlag": "boolean",
             "Name": "string", "OpenDate": "dateTime", "OpenFlag": "boolean",
@@ -1176,6 +1186,9 @@ class TypedSensitivityTests(unittest.TestCase):
                 f"\n\tcolumn {column}\n\t\tlineageTag: 00000000-0000-0000-0000-{index:012d}\n"
                 f"\t\tdataType: {dtype}\n\t\tsourceColumn: {column}\n"
             )
+        return table
+
+    def _m2_report_files(self):
         visual = {
             "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.10.0/schema.json",
             "name": "v1",
@@ -1184,6 +1197,25 @@ class TypedSensitivityTests(unittest.TestCase):
                 "title2": {"expr": {"Literal": {"Value": self._m2_titles[1]}}},
             }}]}},
         }
+        return {
+            self._m2_page_path: json.dumps(self._m2_page(self._m2_sites), indent=2),
+            self._m2_visual_path: json.dumps(visual, indent=2),
+        }
+
+    def _m2_write_fixture(self, root, files):
+        for relative, content in files.items():
+            path = Path(root) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode("utf-8"))
+
+    def _m2_tokenizer_fixture(self, root, *, report=False):
+        files = {self._m2_definition / "tables/Events.tmdl": self._m2_table()}
+        if report:
+            files.update(self._m2_report_files())
+        self._m2_write_fixture(root, files)
+        return tmdl.load_model(str(Path(root) / self._m2_definition))
+
+    def _m2_workspace(self, root, private, policy):
         files = {
             Path("Mini.pbip"): json.dumps({
                 "version": "1.0", "artifacts": [
@@ -1191,19 +1223,15 @@ class TypedSensitivityTests(unittest.TestCase):
                 ],
             }),
             Path("Mini.SemanticModel/model.tmdl"): "database\n\nref table Events\n",
-            self._m2_definition / "tables/Events.tmdl": table,
+            self._m2_definition / "tables/Events.tmdl": self._m2_table(),
             Path("Mini.SemanticModel/definition.pbism"): json.dumps({"version": "4.0", "settings": {}}),
             Path("Mini.Report/definition.pbir"): json.dumps({
                 "version": "4.0", "datasetReference": {"byPath": {"path": "../Mini.SemanticModel"}},
             }),
-            self._m2_page_path: json.dumps(self._m2_page(self._m2_sites), indent=2),
-            self._m2_visual_path: json.dumps(visual, indent=2),
+            **self._m2_report_files(),
             Path(".pbz/policy.json"): json.dumps({**self._m2_policy, **policy}),
         }
-        for relative, content in files.items():
-            path = Path(root) / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content.encode("utf-8"))
+        self._m2_write_fixture(root, files)
         ws = common.Workspace(root)
         ws.private = private
         return ws, ws.project()
@@ -1233,11 +1261,18 @@ class TypedSensitivityTests(unittest.TestCase):
         self.assertEqual(result["result"], "PUSHED", result)
         self.assertEqual(real_page.read_bytes(), authored.replace(before, after, 1))
 
+    def _m2_sensitive_sites(self, policy):
+        key = tuple(sorted(policy.items()))
+        if key not in self._m2_pull_cache:
+            with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
+                ws, project = self._m2_workspace(root, private, policy)
+                self._m2_pull_cache[key] = tuple(self._m2_pull(ws, project))
+        return self._m2_pull_cache[key]
+
     def test_sensitive_datetime_hidden(self):
         for policy in ({}, {"literals": "strict"}):
-            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
-                ws, project = self._m2_workspace(root, private, policy)
-                sites = self._m2_pull(ws, project)
+            with self.subTest(policy=policy):
+                sites = self._m2_sensitive_sites(policy)
                 for index in (0, 1):
                     column, value = sites[index]
                     self.assertEqual(column, "SecretDate")
@@ -1246,9 +1281,8 @@ class TypedSensitivityTests(unittest.TestCase):
 
     def test_sensitive_offset_hidden(self):
         for policy in ({}, {"literals": "strict"}):
-            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
-                ws, project = self._m2_workspace(root, private, policy)
-                sites = self._m2_pull(ws, project)
+            with self.subTest(policy=policy):
+                sites = self._m2_sensitive_sites(policy)
                 column, value = sites[3]
                 self.assertEqual(column, "SecretStamp")
                 self._m2_assert_token(column, value)
@@ -1256,9 +1290,8 @@ class TypedSensitivityTests(unittest.TestCase):
 
     def test_sensitive_bool_hidden(self):
         for policy in ({}, {"literals": "strict"}):
-            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
-                ws, project = self._m2_workspace(root, private, policy)
-                sites = self._m2_pull(ws, project)
+            with self.subTest(policy=policy):
+                sites = self._m2_sensitive_sites(policy)
                 for column, value in sites[4:6]:
                     self.assertEqual(column, "SecretFlag")
                     self._m2_assert_token(column, value)
@@ -1410,8 +1443,7 @@ class TypedSensitivityTests(unittest.TestCase):
                 return super().literal(value, vtype, column)
 
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
-            self._m2_workspace(root, private, {})
-            model = tmdl.load_model(str(Path(root) / self._m2_definition))
+            model = self._m2_tokenizer_fixture(root, report=True)
             clf = RecordingClassifier(model, self._m2_policy)
             tm = tokens.TokenMap(private)
             page = (Path(root) / self._m2_page_path).read_text(encoding="utf-8")
@@ -1451,8 +1483,7 @@ class TypedSensitivityTests(unittest.TestCase):
 
     def test_raw_spellings_round_trip(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
-            self._m2_workspace(root, private, {})
-            model = tmdl.load_model(str(Path(root) / self._m2_definition))
+            model = self._m2_tokenizer_fixture(root)
             clf = Classifier(model, None, self._m2_policy)
             tm = tokens.TokenMap(private)
             page = self._m2_page((("SecretFlag", "true"), ("SecretFlag", "true\n")))
@@ -1471,6 +1502,29 @@ class TypedSensitivityTests(unittest.TestCase):
 
 
 class EmbeddedRowConstructorTests(unittest.TestCase):
+    _m3_events_cache = None
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls._m3_events_cache = cls._m3_model(tmp.name, {"Events": cls.EVENTS})
+        cls._m3_events_doc_hash = cls._m3_doc_hash()
+        cls._m3_public_pull_cache = {}
+        cls.addClassCleanup(cls._m3_public_pull_cache.clear)
+
+    @classmethod
+    def _m3_doc_hash(cls):
+        return {
+            path: hashlib.sha256(doc.text.encode("utf-8")).digest()
+            for path, doc in cls._m3_events_cache.docs.items()
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        unittest.TestCase().assertEqual(cls._m3_doc_hash(), cls._m3_events_doc_hash)
+        cls._m3_events_cache = None
+
     EVENTS = [
         ("Name", "string"), ("Amount", "double"), ("When", "dateTime"),
         ("Kind", "string"), ("R", "string"), ("X", "double"), ("Net Amount", "double"),
@@ -1491,7 +1545,8 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
         result.dirty = False
         return result
 
-    def _m3_header(self, table, columns):
+    @staticmethod
+    def _m3_header(table, columns):
         header = f"table {table}\n"
         for name, dtype in columns:
             if " " in name:
@@ -1499,22 +1554,23 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
             header += f"\tcolumn {name}\n\t\tdataType: {dtype}\n"
         return header
 
-    def _m3_model(self, root, spec):
+    @classmethod
+    def _m3_model(cls, root, spec):
         tables = Path(root) / "tables"
         tables.mkdir()
         for table, columns in spec.items():
             (tables / f"{table}.tmdl").write_text(
-                self._m3_source(table, columns, "0"), encoding="utf-8",
+                cls._m3_source(table, columns, "0"), encoding="utf-8",
             )
         return tmdl.load_model(root)
 
     def _m3_events(self):
-        root = self.enterContext(tempfile.TemporaryDirectory())
-        return self._m3_model(root, {"Events": self.EVENTS})
+        return self._m3_events_cache
 
-    def _m3_source(self, table, columns, expr, kind="m"):
+    @classmethod
+    def _m3_source(cls, table, columns, expr, kind="m"):
         return (
-            self._m3_header(table, columns)
+            cls._m3_header(table, columns)
             + f"\tpartition {table} = {kind}\n\t\tmode: import\n\t\tsource = {expr}\n"
         )
 
@@ -1543,11 +1599,14 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
     def _m3_line_tokens(self, line):
         return [token.split("#", 1)[0] for token in self._m3_tokens_in(line)]
 
-    def _m3_workspace(self, root, private, tables, policy):
+    def _m3_patch_dpapi(self):
         if os.name != "nt":
             # These synthetic workspaces exercise pull and push on hosts without Windows DPAPI.
             self.enterContext(patch.object(dpapi, "protect", side_effect=lambda data: data))
             self.enterContext(patch.object(dpapi, "unprotect", side_effect=lambda data: data))
+
+    def _m3_workspace(self, root, private, tables, policy):
+        self._m3_patch_dpapi()
         m2 = TypedSensitivityTests()
         visual = {
             "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.10.0/schema.json",
@@ -1641,8 +1700,24 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
         for path, original in originals.items():
             self.assertEqual((Path(root) / path).read_bytes(), self._m3_edit + original)
 
+    def _m3_public_pull_workspace(self, policy, *, consume=False):
+        key = tuple(sorted(policy.items()))
+        if key not in self._m3_public_pull_cache:
+            cls = type(self)
+            root = cls.enterClassContext(tempfile.TemporaryDirectory())
+            private = cls.enterClassContext(tempfile.TemporaryDirectory())
+            tables = self._m3_forms()
+            ws, project = self._m3_workspace(root, private, tables, policy)
+            mirror.pull(ws, project)
+            self._m3_public_pull_cache[key] = (root, private, ws, project, tables)
+        elif consume:
+            self._m3_patch_dpapi()
+        if consume:
+            # A push modifies this workspace. A later equivalence test needs a fresh pull.
+            return self._m3_public_pull_cache.pop(key)
+        return self._m3_public_pull_cache[key]
+
     def test_public_pull_equivalence(self):
-        tables = self._m3_forms()
         expected_labels = {
             "FDataTable": ("Name", "Amount", "Name", "Amount"),
             "FHashType": ("Name", "Amount", "Name", "Amount"),
@@ -1656,9 +1731,8 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
         }
         fragments = ("{7}", "{7,", ", 7}", ", 7,", "Amount = 7]")
         for policy in self._m3_modes:
-            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
-                ws, project = self._m3_workspace(root, private, tables, policy)
-                mirror.pull(ws, project)
+            with self.subTest(policy=policy):
+                root, _private, ws, project, tables = self._m3_public_pull_workspace(policy)
                 paired_lines = {}
                 for table, (columns, _, _) in tables.items():
                     with self.subTest(table=table):
@@ -1685,11 +1759,9 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
                 )
 
     def test_public_pull_push_restores_each_file(self):
-        tables = self._m3_forms()
         for policy in self._m3_modes:
-            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
-                ws, project = self._m3_workspace(root, private, tables, policy)
-                mirror.pull(ws, project)
+            with self.subTest(policy=policy):
+                root, _private, ws, project, tables = self._m3_public_pull_workspace(policy, consume=True)
                 for table, (columns, _, _) in tables.items():
                     path = self._m3_table_path(table)
                     self._m3_assert_hidden(
@@ -4048,6 +4120,39 @@ class T303ATokens5ProductionTests(unittest.TestCase):
         self.assertEqual(len(spans), 1)
         self.assertEqual(text[spans[0][0]:spans[0][1]],
                          unicodedata.normalize("NFD", "Café Alpha Beta"))
+
+class T310T0511WitnessTests(unittest.TestCase):
+    def test_disclosure_fixtures_are_shared(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        suites = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+        cache_names = {
+            target.id
+            for suite in suites
+            for statement in suite.body
+            for target in (
+                statement.targets if isinstance(statement, ast.Assign)
+                else [statement.target] if isinstance(statement, ast.AnnAssign)
+                else []
+            )
+            if isinstance(target, ast.Name)
+        }
+        self.assertEqual({"_m2_pull_cache", "_m3_events_cache"} - cache_names, set())
+
+        methods = {
+            method.name
+            for suite in suites
+            for method in suite.body if isinstance(method, ast.FunctionDef)
+        }
+        public_pull_tests = {
+            name for name in methods if name.startswith("test_") and "public_pull" in name
+        }
+        self.assertTrue(
+            "_m3_public_pull_workspace" in methods or len(public_pull_tests) == 1,
+            "Expected merged public-pull coverage or a shared workspace helper",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

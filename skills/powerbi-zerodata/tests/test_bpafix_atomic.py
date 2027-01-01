@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -60,25 +61,37 @@ def file_map(root):
 
 
 class BpaFixAtomicTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        root = os.path.join(self.tmp.name, "ws")
+    @classmethod
+    def setUpClass(cls):
+        template_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(template_dir.cleanup)
+        cls._template = template_dir.name
+        root = os.path.join(cls._template, "ws")
         test_parity.build(root)
-        self.ws = common.Workspace(root)
-        self.ws.private = os.path.join(self.tmp.name, "private")
-        os.makedirs(self.ws.private)
-        self.project = self.ws.project()
-        mirror.pull(self.ws, self.project)
-        self.rule = "NUMERIC_COLUMN_SUMMARIZE_BY"
+        ws = common.Workspace(root)
+        ws.private = os.path.join(cls._template, "private")
+        os.makedirs(ws.private)
+        project = ws.project()
+        mirror.pull(ws, project)
         # Sales[Amount] is the only visible summed column. A second table makes the commit two writes.
-        customer = os.path.join(self.project.mirror_model, "definition", "tables", "Customer.tmdl")
+        customer = os.path.join(project.mirror_model, "definition", "tables", "Customer.tmdl")
         with open(customer, encoding="utf-8") as f:
             text = f.read()
         old = "\t\tisHidden\n\t\tlineageTag: 20000000-0000-0000-0000-000000000005\n\t\tsummarizeBy: none"
-        self.assertIn(old, text)
+        if old not in text:
+            raise AssertionError(f"{old!r} not found in {text!r}")
         with open(customer, "w", encoding="utf-8", newline="") as f:
             f.write(text.replace(old, "\t\tlineageTag: 20000000-0000-0000-0000-000000000005\n\t\tsummarizeBy: sum", 1))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        fixture = os.path.join(self.tmp.name, "fixture")
+        shutil.copytree(self._template, fixture)
+        self.ws = common.Workspace(os.path.join(fixture, "ws"))
+        self.ws.private = os.path.join(fixture, "private")
+        self.project = self.ws.project()
+        self.rule = "NUMERIC_COLUMN_SUMMARIZE_BY"
 
     def _assert_fired(self, fault):
         """The fault fired at write `fault.at` on a planned table file, earlier writes completed first."""
@@ -268,6 +281,24 @@ class ZRollbackCensus(unittest.TestCase):
         required = {("fix", 1), ("fix", 2)}
         covered = {(operation, position) for operation, position, _, _ in ROLLBACK_REGISTRY}
         self.assertEqual(sorted(required - covered), [], "missing BPA fix rollback positions")
+
+
+class T310T1810WitnessTests(unittest.TestCase):
+    def test_atomic_tests_copy_a_class_template(self):
+        import ast
+        from pathlib import Path
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        atomic_tests = [node for node in tree.body
+                        if isinstance(node, ast.ClassDef) and node.name == "BpaFixAtomicTests"]
+        self.assertEqual(len(atomic_tests), 1)
+        self.assertIn("setUpClass", {node.name for node in atomic_tests[0].body
+                                   if isinstance(node, ast.FunctionDef)})
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == "copytree"
+            and any(ast.unparse(arg).split(".")[-1] == "_template" for arg in node.args)
+            for node in ast.walk(atomic_tests[0])
+        ), "Expected copytree to use _template")
 
 
 if __name__ == "__main__":

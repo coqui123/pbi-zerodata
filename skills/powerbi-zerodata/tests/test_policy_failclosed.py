@@ -158,23 +158,24 @@ class PolicyFailClosedTests(unittest.TestCase):
         self.assertEqual(policy.load(self.ws)["disclosure"], "shape")
         self.assertIsNone(guard.classify_path(os.path.join(self.ws.mirror, "X.SemanticModel", "definition", "model.tmdl")))
         for body in ({}, {"synthetic": True}, {"version": 1, "note": "kept"}):
-            _reset()
-            policy.save(self.ws, {"version": 1, **body} if body else {"version": 1})
-            if body == {}:
-                with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
-                    handle.write("{}")
-            elif body == {"synthetic": True}:
-                with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
-                    handle.write(json.dumps({"synthetic": True}))
-            else:
-                with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
-                    handle.write(json.dumps(body))
+            with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(body))
             _reset()
             loaded = policy.load(self.ws)
-            self.assertTrue(policy.security_values_ok(json.loads(open(self.ws.policy_path, encoding="utf-8").read())))
-            self.assertTrue(guard.security_values_ok(json.loads(open(self.ws.policy_path, encoding="utf-8").read())))
+            with open(self.ws.policy_path, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            self.assertTrue(policy.security_values_ok(raw))
+            self.assertTrue(guard.security_values_ok(raw))
             if "note" in body:
                 self.assertEqual(loaded["note"], "kept")
+
+    def test_valid_policy_save_load_round_trip(self):
+        policy.save(self.ws, {"version": 1, "synthetic": True, "note": "kept"})
+        _reset()
+        loaded = policy.load(self.ws)
+        self.assertEqual(loaded["version"], 1)
+        self.assertTrue(loaded["synthetic"])
+        self.assertEqual(loaded["note"], "kept")
 
     def test_invalid_values_refuse_and_lock_down(self):
         samples = [
@@ -683,8 +684,13 @@ class PolicyFailClosedTests(unittest.TestCase):
             handle.write("{")
         event = {"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": self.ws.root,
                  "tool_input": {"file_path": os.path.join(self.ws.mirror, "X.SemanticModel", "definition", "model.tmdl")}}
-        proc = subprocess.run([sys.executable, "-I", "-S", os.path.join(SKILL, "pbz", "guard.py"), "--agent", "test"],
-                              input=json.dumps(event), text=True, capture_output=True, cwd=self.ws.root)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", os.path.join(SKILL, "pbz", "guard.py"), "--agent", "test"],
+                input=json.dumps(event), text=True, capture_output=True, cwd=self.ws.root, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("Isolated guard process timed out after 120 seconds")
         self.assertEqual(proc.returncode, 0)
         self._assert_structured_deny(proc.stdout, proc.stderr)
 
@@ -1280,6 +1286,38 @@ class PolicyUnsafeRefusalTests(unittest.TestCase):
             self.assertEqual(payload2.get("error"), "UNSAFE_PATH")
             with open(ext_leaf, "rb") as handle:
                 self.assertEqual(handle.read(), ext_bytes)
+
+
+class T310T3711WitnessTests(unittest.TestCase):
+    def test_isolated_guard_process_has_timeout(self):
+        import ast
+        import inspect
+        from textwrap import dedent
+
+        target = PolicyFailClosedTests.test_isolated_guard_process_denies_without_traceback
+        tree = ast.parse(dedent(inspect.getsource(target)))
+        runs = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "subprocess.run"
+        ]
+        self.assertTrue(runs, "Expected a subprocess.run call")
+        for call in runs:
+            self.assertIn("timeout", {keyword.arg for keyword in call.keywords})
+
+
+class T310T3712WitnessTests(unittest.TestCase):
+    def test_policy_shapes_do_not_call_save(self):
+        import ast
+        import inspect
+        from textwrap import dedent
+
+        target = PolicyFailClosedTests.test_missing_defaults_and_valid_shapes_load
+        tree = ast.parse(dedent(inspect.getsource(target)))
+        calls = {
+            ast.unparse(node.func) for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+        }
+        self.assertNotIn("policy.save", calls)
 
 
 if __name__ == "__main__":

@@ -134,8 +134,6 @@ APPROVED_WINDOWS = {
              'POSIX clearing prerequisite fsync'),
             ('__main__.SnapshotPairPublicationTests.test_case_30_timeout_retries_child_kill_before_confirming_exit',
              'POSIX native cleanup faults'),
-            ('__main__.SnapshotPairPublicationTests.test_case_30_unconfirmed_timeout_retains_prepared_journal',
-             'POSIX child cleanup'),
             ('__main__.SnapshotPairPublicationTests.test_case_30_unmoved_supersede_runtime_error_leaves_flag',
              'POSIX native communicate fault'),
             ('__main__.SnapshotPairPublicationTests.test_case_33_posix_drain_probe_excludes_contender',

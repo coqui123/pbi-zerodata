@@ -1122,6 +1122,17 @@ class RenameBindingsTests(unittest.TestCase):
         path.write_text(json.dumps(obj))
         return ws, project, mdef, path
 
+    def _minimal_report_project(self, obj):
+        ws, project, mdef = self._project()
+        Path(mdef, "tables", "Sales.tmdl").unlink()
+        _write(os.path.join(mdef, "roles", "Reader.tmdl"),
+               "role Reader\n\ttablePermission Sales\n\t\tcolumnPermission Amount\n\t\t\tmetadataPermission: none\n"
+               "\ttablePermission Other\n\t\tcolumnPermission Amount\n\t\t\tmetadataPermission: read\n")
+        path = Path(project.mirror_report, "definition", "report.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(obj))
+        return ws, project, mdef, path
+
     @staticmethod
     def _valid_column_rename_ops(mdef):
         ops = []
@@ -2042,9 +2053,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertNotIn("table 'Sales.Region'", declarations)
 
     def test_table_rename_shorter_source_not_blocked_by_destination_set(self):
-        ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "A.B.C.X"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": [{"queryRef": "A.B.C.X"}]})
         _write(os.path.join(mdef, "tables", "ABC.tmdl"),
                "table 'A.B.C'\n\tcolumn X\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2054,9 +2063,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["refs"][0]["queryRef"], "A.X")
 
     def test_table_rename_longer_destination_extending_shorter_entity_allowed(self):
-        ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "A.X"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": [{"queryRef": "A.X"}]})
         _write(os.path.join(mdef, "tables", "A.tmdl"),
                "table A\n\tcolumn X\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2066,9 +2073,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["refs"][0]["queryRef"], "A.B.C.X")
 
     def test_table_rename_destination_suffix_classified_post_rename(self):
-        ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Old.Sub.X.Old.Level"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": [{"queryRef": "Old.Sub.X.Old.Level"}]})
         _write(os.path.join(mdef, "tables", "Old.tmdl"),
                "table Old\n\tcolumn 'Sub.X.Old.Level'\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Dest.Sub.tmdl"),
@@ -2101,9 +2106,7 @@ class RenameBindingsTests(unittest.TestCase):
         self._assert_refused(ws, "AMBIGUOUS", lambda: rename.rename(ws, project, "table", "Sales", "Calendar"))
 
     def test_table_rename_unrecognizable_extension_path_unicode_name_refused(self):
-        ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "İ.M.Calendar.Year"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": [{"queryRef": "İ.M.Calendar.Year"}]})
         _write(os.path.join(mdef, "tables", "I.tmdl"),
                "table 'İ'\n\tcolumn X\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2114,9 +2117,7 @@ class RenameBindingsTests(unittest.TestCase):
     def test_table_rename_literal_destination_not_reparsed_as_wrapper(self):
         fld = {"Column": {"Expression": {"SourceRef": {"Entity": "Totals"}}, "Property": "Amount)"},
                "queryRef": "Totals.Amount)"}
-        ws, project, mdef, path = self._report_project({"projections": [fld]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"projections": [fld]})
         _write(os.path.join(mdef, "tables", "Totals.tmdl"),
                "table Totals\n\tcolumn 'Amount)'\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
@@ -2127,9 +2128,7 @@ class RenameBindingsTests(unittest.TestCase):
     def test_table_rename_literal_paths_looking_like_wrappers_follow(self):
         fld = {"Column": {"Expression": {"SourceRef": {"Entity": "Sum(Old"}}, "Property": "Amount)"},
                "queryRef": "Sum(Old.Amount)"}
-        ws, project, mdef, path = self._report_project({"projections": [fld]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"projections": [fld]})
         _write(os.path.join(mdef, "tables", "SumOld.tmdl"),
                "table 'Sum(Old'\n\tcolumn 'Amount)'\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "New.tmdl"),
@@ -2138,9 +2137,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["projections"][0]["queryRef"], "Sum(New.Amount)")
 
     def test_table_rename_wrapped_emission_recognizability_on_inner_path(self):
-        ws, project, mdef, path = self._report_project({"refs": [{"metadata": "Sum(Sales.Amount.Level)"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": [{"metadata": "Sum(Sales.Amount.Level)"}]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "SumRevenue.tmdl"),
@@ -2149,9 +2146,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["refs"][0]["metadata"], "Sum(Revenue.Amount.Level)")
 
     def test_table_rename_recognizability_picks_most_consuming_base(self):
-        ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Sales.İİİ.X.Y"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": [{"queryRef": "Sales.İİİ.X.Y"}]})
         col1 = "i\u0307" * 3
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn '" + col1 + "'\n\t\tdataType: string\n\tcolumn 'İİİ.X'\n\t\tdataType: string\n")
@@ -2178,9 +2173,7 @@ class RenameBindingsTests(unittest.TestCase):
             ws, project, "column", "Cost", "Region.Amount.İSales.Year", table="Sales"))
 
     def test_column_rename_extension_bare_and_spaced_refs_stay_row_context_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2197,9 +2190,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(ms["Ctx"], "SUMX('Sales', [Net])")
 
     def test_column_rename_into_column_on_other_table_refused(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -2211,9 +2202,7 @@ class RenameBindingsTests(unittest.TestCase):
                              lambda: rename.rename(ws, project, "column", "Amount", "Total", table="Sales"))
 
     def test_table_rename_capturing_extension_var_refused(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2223,9 +2212,7 @@ class RenameBindingsTests(unittest.TestCase):
         self._assert_refused(ws, "AMBIGUOUS", lambda: rename.rename(ws, project, "table", "Sales", "Batch"))
 
     def test_column_rename_return_keyword_not_a_spaced_qualifier(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2239,9 +2226,7 @@ class RenameBindingsTests(unittest.TestCase):
 
     def test_table_rename_keyword_qualifier_untouched_quoted_follows(self):
         def fresh(expr):
-            ws, project, mdef, path = self._report_project({"refs": []})
-            for f in os.listdir(os.path.join(mdef, "tables")):
-                os.remove(os.path.join(mdef, "tables", f))
+            ws, project, mdef, path = self._minimal_report_project({"refs": []})
             _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                    "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
             _write(os.path.join(mdef, "tables", "Return.tmdl"),
@@ -2263,9 +2248,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "SUM('Archive' [Amount])")
 
     def test_column_rename_keyword_qualifier_row_context_still_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Return.tmdl"),
@@ -2280,9 +2263,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(ms[0]["expression"], "SUMX(Sales, VAR x = 1 RETURN [Net] + x)")
 
     def test_unanchored_bare_native_query_ref_with_two_owners_stays(self):
-        ws, project, mdef, path = self._report_project({"projections": [{"nativeQueryRef": "Amount"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"projections": [{"nativeQueryRef": "Amount"}]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -2292,9 +2273,7 @@ class RenameBindingsTests(unittest.TestCase):
                          {"projections": [{"nativeQueryRef": "Amount"}]})
 
     def test_table_rename_return_keyword_standalone_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Return.tmdl"),
@@ -2307,9 +2286,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "VAR x = 1 RETURN x")
 
     def test_unanchored_bare_native_query_ref_vs_extension_measure_stays(self):
-        ws, project, mdef, path = self._report_project({"projections": [{"nativeQueryRef": "Amount"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"projections": [{"nativeQueryRef": "Amount"}]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2320,9 +2297,7 @@ class RenameBindingsTests(unittest.TestCase):
                          {"projections": [{"nativeQueryRef": "Amount"}]})
 
     def test_unanchored_bare_native_query_ref_dotted_name_two_owners_stays(self):
-        ws, project, mdef, path = self._report_project({"projections": [{"nativeQueryRef": "Net.Amount"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"projections": [{"nativeQueryRef": "Net.Amount"}]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn 'Net.Amount'\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -2332,9 +2307,7 @@ class RenameBindingsTests(unittest.TestCase):
                          {"projections": [{"nativeQueryRef": "Net.Amount"}]})
 
     def test_unanchored_bare_ref_dotted_extension_measure_blocks_plain_does_not(self):
-        ws, project, mdef, path = self._report_project({"projections": [{"nativeQueryRef": "Net.Amount"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"projections": [{"nativeQueryRef": "Net.Amount"}]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn 'Net.Amount'\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2344,9 +2317,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()),
                          {"projections": [{"nativeQueryRef": "Net.Amount"}]})
 
-        ws, project, mdef, path = self._report_project({"projections": [{"nativeQueryRef": "Amount"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"projections": [{"nativeQueryRef": "Amount"}]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2357,9 +2328,7 @@ class RenameBindingsTests(unittest.TestCase):
                          {"projections": [{"nativeQueryRef": "Revised"}]})
 
     def test_wrapped_query_ref_emission_ignores_bare_name_collision(self):
-        ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Sum(Sales.Amount)"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": [{"queryRef": "Sum(Sales.Amount)"}]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -2368,9 +2337,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()), {"refs": [{"queryRef": "Sum(Sales.Total)"}]})
 
     def test_table_rename_to_keyword_name_quotes_and_renames_on(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2384,9 +2351,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS('Archive')")
 
     def test_bare_ref_ambiguous_between_model_and_extension_measure_stays(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tmeasure M = 1\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2398,9 +2363,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(f, "[M]")
 
     def test_column_rename_keyword_mask_keeps_row_context(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -2416,9 +2379,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "SUMX(Sales, VAR x = Budget RETURN [Net])")
 
     def test_table_rename_sort_keyword_untouched_quoted_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Asc.tmdl"),
@@ -2435,9 +2396,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(ms["N"], "COUNTROWS('Archive')")
 
     def test_table_rename_dense_ties_untouched_quoted_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Dense.tmdl"),
@@ -2454,9 +2413,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(ms["N"], "COUNTROWS('Archive')")
 
     def test_table_rename_to_reserved_keyword_destination_quoted(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2467,9 +2424,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS('Evaluate')")
 
     def test_table_rename_interval_argument_untouched_quoted_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Calendar.tmdl"),
                "table Calendar\n\tcolumn Date\n\t\tdataType: dateTime\n")
         _write(os.path.join(mdef, "tables", "Year.tmdl"),
@@ -2483,9 +2438,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS(DATEADD('Calendar'[Date], -1, YEAR)) + COUNTROWS('Archive')")
 
     def test_table_rename_datediff_interval_untouched_quoted_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Hour.tmdl"),
@@ -2499,9 +2452,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "DATEDIFF(DATE(2024,1,1), DATE(2024,1,2), HOUR) + COUNTROWS('Archive')")
 
     def test_column_rename_keyword_row_context_poison_masked(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Return.tmdl"),
@@ -2515,9 +2466,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "SUMX(VAR x = 1 RETURN Sales, [Net])")
 
     def test_table_rename_crossfilter_direction_untouched_quoted_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn ProductKey\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Product.tmdl"),
@@ -2535,9 +2484,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "CALCULATE(COUNTROWS('Archive'), CROSSFILTER(Sales[ProductKey], Product[ProductKey], BOTH))")
 
     def test_table_rename_crossfilter_directional_spelling_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "A.tmdl"),
                "table A\n\tcolumn K\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "B.tmdl"),
@@ -2553,9 +2500,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "CALCULATE(COUNTROWS('Archive'), CROSSFILTER(A[K], B[K], OneWay_LeftFiltersRight))")
 
     def test_column_rename_keyword_touching_bracket_still_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2567,9 +2512,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "SUMX(Sales, VAR x = 1 RETURN[Net] + x)")
 
     def test_table_rename_window_boundary_modes_untouched_quoted_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Abs.tmdl"),
@@ -2586,9 +2529,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(ms["N"], "SUM('Archive'[Amount])")
 
     def test_table_rename_rank_blank_option_untouched_quoted_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Last.tmdl"),
@@ -2602,9 +2543,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "RANK(DENSE, ALL(Sales[Amount]), ORDERBY(Sales[Amount], ASC), LAST) + COUNTROWS('Archive')")
 
     def test_table_rename_blanks_and_convert_type_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Blanks.tmdl"),
@@ -2617,9 +2556,7 @@ class RenameBindingsTests(unittest.TestCase):
         m = json.loads(ext_path.read_text())["entities"][0]["measures"][0]["expression"]
         self.assertEqual(m, "RANK(DENSE, ALL(Sales[Amount]), ORDERBY(Sales[Amount], ASC BLANKS LAST))")
 
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Integer.tmdl"),
                "table Integer\n\tcolumn Code\n\t\tdataType: string\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2631,9 +2568,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "CONVERT(1, INTEGER) + COUNTROWS('Archive')")
 
     def test_table_rename_datatable_type_and_precise_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Int64.tmdl"),
                "table Int64\n\tcolumn Code\n\t\tdataType: string\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2644,9 +2579,7 @@ class RenameBindingsTests(unittest.TestCase):
         m = json.loads(ext_path.read_text())["entities"][0]["measures"][0]["expression"]
         self.assertEqual(m, "COUNTROWS(DATATABLE(\"K\", INT64, {{1}})) + COUNTROWS('Archive')")
 
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "FiscalCalendar.tmdl"),
                "table FiscalCalendar\n\tcolumn Date\n\t\tdataType: dateTime\n")
         _write(os.path.join(mdef, "tables", "Precise.tmdl"),
@@ -2660,9 +2593,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS(DATEADD(FiscalCalendar, 1, MONTH, PRECISE)) + COUNTROWS('Archive')")
 
     def test_table_rename_dateadd_extending_option_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "FiscalCalendar.tmdl"),
                "table FiscalCalendar\n\tcolumn Date\n\t\tdataType: dateTime\n")
         _write(os.path.join(mdef, "tables", "Extending.tmdl"),
@@ -2676,9 +2607,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS(DATEADD(FiscalCalendar, 1, MONTH, EXTENDING)) + COUNTROWS('Archive')")
 
     def test_table_rename_dateadd_anchored_option_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "FiscalCalendar.tmdl"),
                "table FiscalCalendar\n\tcolumn Date\n\t\tdataType: dateTime\n")
         _write(os.path.join(mdef, "tables", "Anchored.tmdl"),
@@ -2692,9 +2621,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS(DATEADD(FiscalCalendar, -1, MONTH, PRECISE, ANCHORED)) + COUNTROWS('Archive')")
 
     def test_table_rename_endaligned_and_text_type_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "FiscalCalendar.tmdl"),
                "table FiscalCalendar\n\tcolumn Date\n\t\tdataType: dateTime\n")
         _write(os.path.join(mdef, "tables", "EndAligned.tmdl"),
@@ -2707,9 +2634,7 @@ class RenameBindingsTests(unittest.TestCase):
         m = json.loads(ext_path.read_text())["entities"][0]["measures"][0]["expression"]
         self.assertEqual(m, "COUNTROWS(DATEADD(FiscalCalendar, 1, MONTH, ENDALIGNED)) + COUNTROWS('Archive')")
 
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Text.tmdl"),
                "table Text\n\tcolumn Code\n\t\tdataType: string\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2721,9 +2646,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS(DATATABLE(\"K\", TEXT, {{\"x\"}})) + COUNTROWS('Archive')")
 
     def test_table_rename_datatable_decimal_alias_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Decimal.tmdl"),
                "table Decimal\n\tcolumn Code\n\t\tdataType: string\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2735,9 +2658,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS(DATATABLE(\"K\", DECIMAL, {{1}})) + COUNTROWS('Archive')")
 
     def test_column_rename_extension_ref_does_not_poison_row_inference(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n\tcolumn SortKey\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Decoy.tmdl"),
@@ -2752,9 +2673,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "SUMX(TOPN(Budget [Limit], Sales, Sales[SortKey]), [Net])")
 
     def test_bare_extension_measure_does_not_poison_row_inference(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n\tcolumn SortKey\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Decoy.tmdl"),
@@ -2768,11 +2687,9 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "SUMX(TOPN([Limit], Sales, Sales[SortKey]), [Amount])")
 
     def test_anchor_in_select_name_counts_for_bare_native_query_ref(self):
-        ws, project, mdef, path = self._report_project({
+        ws, project, mdef, path = self._minimal_report_project({
             "Select": [{"Name": "Sales.Amount", "Expression": "Sales[Amount]"}],
             "projections": [{"nativeQueryRef": "Amount"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -2781,9 +2698,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["projections"][0]["nativeQueryRef"], "Net")
 
     def test_table_rename_datatable_logical_alias_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Logical.tmdl"),
                "table Logical\n\tcolumn Code\n\t\tdataType: string\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2795,9 +2710,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "COUNTROWS(DATATABLE(\"Flag\", LOGICAL, {{TRUE()}})) + COUNTROWS('Archive')")
 
     def test_column_rename_model_table_extension_ref_does_not_poison_row_inference(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n\tcolumn SortKey\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Decoy.tmdl"),
@@ -2811,9 +2724,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "SUMX(TOPN(Decoy [Limit], Sales, Sales[SortKey]), [Net])")
 
     def test_table_rename_extension_ref_qualifier_still_follows(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Decoy.tmdl"),
                "table Decoy\n\tcolumn Limit\n\t\tdataType: int64\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2825,9 +2736,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "Plan [Limit] + COUNTROWS(Plan)")
 
     def test_table_rename_mask_glue_phantom_untouched(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "RETURN111111.tmdl"),
                "table RETURN111111\n\tcolumn Code\n\t\tdataType: string\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2839,9 +2748,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(m, "VAR x = 1 RETURN'B'[M]")
 
     def test_column_rename_mask_glue_does_not_steer_row_inference(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n\tcolumn SortKey\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "RETURN111111.tmdl"),
@@ -2917,9 +2824,7 @@ class RenameBindingsTests(unittest.TestCase):
             **fld("Sales"),
             "details": {"left": fld("Budget"), "right": fld("Forecast"),
                         "nativeQueryRef": "Amount"}}]}
-        ws, project, mdef, path = self._report_project(doc)
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project(doc)
         for name in ("Sales", "Budget", "Forecast"):
             _write(os.path.join(mdef, "tables", f"{name}.tmdl"),
                    f"table {name}\n\tcolumn Amount\n\t\tdataType: int64\n")
@@ -2934,9 +2839,7 @@ class RenameBindingsTests(unittest.TestCase):
             **fld("Sales"),
             "details": {"left": fld("Budget"), "right": fld("Forecast"),
                         "refs": [{"nativeQueryRef": "Amount"}]}}]}
-        ws, project, mdef, path = self._report_project(doc)
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project(doc)
         for name in ("Sales", "Budget", "Forecast"):
             _write(os.path.join(mdef, "tables", f"{name}.tmdl"),
                    f"table {name}\n\tcolumn Amount\n\t\tdataType: int64\n")
@@ -2945,10 +2848,8 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(got, "Amount")
 
     def test_two_calls_are_not_one_wrapper(self):
-        ws, project, mdef, path = self._report_project(
+        ws, project, mdef, path = self._minimal_report_project(
             {"refs": [{"metadata": "SUM(Sales.A) + SUM(Sales.B)"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn A\n\t\tdataType: int64\n\tcolumn B\n\t\tdataType: int64\n"
                "\tcolumn 'A) + SUM(Sales.B'\n\t\tdataType: int64\n")
@@ -2964,9 +2865,7 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(got, "Sum(Sales.Amount)")
 
     def _references_project(self):
-        ws, project, mdef, path = self._report_project({"refs": []})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
+        ws, project, mdef, path = self._minimal_report_project({"refs": []})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n\tmeasure Net = 1\n")
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
@@ -2996,15 +2895,14 @@ class RenameBindingsTests(unittest.TestCase):
     def test_extension_inventory_symlink_escape_refused(self):
         ws, project, mdef, path = self._report_project({"refs": []})
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
-        outside = Path(tempfile.mkdtemp()) / "outside-ext.json"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        outside = Path(tmp.name) / "outside-ext.json"
         outside.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [{"name": "Margin", "expression": "1"}]}]}))
-        self.addCleanup(lambda: outside.unlink(missing_ok=True))
         self._symlink_or_skip(ext_path, outside)
-        try:
-            self._assert_refused(ws, "UNSAFE_PATH", lambda: rename.rename(ws, project, "measure", "Keep", "Margin"))
-        finally:
-            outside.unlink(missing_ok=True)
+        self.addCleanup(ext_path.unlink, missing_ok=True)
+        self._assert_refused(ws, "UNSAFE_PATH", lambda: rename.rename(ws, project, "measure", "Keep", "Margin"))
 
     def test_extension_inventory_broken_path_refuses(self):
         import shutil
@@ -3027,7 +2925,10 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"refs": []})
         d = Path(project.mirror_report, "definition")
         shutil.rmtree(d)
-        self._symlink_or_skip(d, Path(tempfile.mkdtemp()), target_is_directory=True)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._symlink_or_skip(d, Path(tmp.name), target_is_directory=True)
+        self.addCleanup(d.unlink, missing_ok=True)
         with self.assertRaises(PbzError) as ctx:
             rename._extension_entities(project.mirror_report)
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
@@ -3037,7 +2938,10 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"refs": []})
         rd = Path(project.mirror_report)
         shutil.rmtree(rd)
-        self._symlink_or_skip(rd, Path(tempfile.mkdtemp()) / "missing-target", target_is_directory=True)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._symlink_or_skip(rd, Path(tmp.name) / "missing-target", target_is_directory=True)
+        self.addCleanup(rd.unlink, missing_ok=True)
         with self.assertRaises(PbzError) as ctx:
             rename._extension_entities(str(rd))
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
@@ -3083,6 +2987,66 @@ class RenameBindingsTests(unittest.TestCase):
                 self.assertFalse(result.wasSuccessful())
                 self.assertEqual(len(result.errors), 1)
 
+    def test_symlink_external_temp_directories_are_cleaned_up(self):
+        names = ("test_extension_inventory_symlink_escape_refused",
+                 "test_extension_inventory_definition_link_refused",
+                 "test_extension_inventory_dangling_report_link_refused")
+
+        # Keep nested skips out of ci_suite's skip telemetry.
+        class LocalResult(unittest.TestResult):
+            def addSkip(self, test, reason):
+                self.skipped.append((test, reason))
+
+        def run_tests():
+            results = []
+            for name in names:
+                result = LocalResult()
+                RenameBindingsTests(name).run(result)
+                results.append(result)
+            return results
+
+        real_mkdtemp = tempfile.mkdtemp
+        for mode in ("normal", "forced-denied", "forced-error"):
+            with self.subTest(mode=mode):
+                recorded = []
+
+                def recording_mkdtemp(*args, **kwargs):
+                    path = real_mkdtemp(*args, **kwargs)
+                    recorded.append(path)
+                    return path
+
+                try:
+                    with patch.object(tempfile, "mkdtemp", recording_mkdtemp):
+                        if mode == "normal":
+                            results = run_tests()
+                        elif mode == "forced-denied":
+                            denied = OSError(errno.EPERM, "privilege not held")
+                            denied.winerror = 1314
+                            with patch.object(Path, "symlink_to", side_effect=denied):
+                                results = run_tests()
+                        else:
+                            with patch.object(Path, "symlink_to",
+                                              side_effect=OSError(errno.ENOSPC, "no space left on device")):
+                                results = run_tests()
+
+                    self.assertGreaterEqual(len(recorded), 3)
+                    for result in results:
+                        if mode == "forced-error":
+                            self.assertEqual(len(result.errors), 1)
+                            self.assertEqual(result.skipped, [])
+                        else:
+                            self.assertEqual(result.failures, [])
+                            self.assertEqual(result.errors, [])
+                            if mode == "forced-denied" or result.skipped:
+                                self.assertEqual(len(result.skipped), 1)
+                                self.assertEqual(result.skipped[0][1], "symlink creation is unavailable")
+
+                    leaked = [p for p in recorded if os.path.exists(p)]
+                    self.assertEqual(leaked, [], f"leaked temp directories in {mode} mode: {leaked}")
+                finally:
+                    for p in recorded:
+                        shutil.rmtree(p, ignore_errors=True)
+
     def test_extension_inventory_report_dir_file_refused(self):
         import shutil
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -3099,10 +3063,8 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(rename._extension_entities(project.mirror_report), [])
 
     def test_bare_native_query_ref_wrapper_shaped_field_name_blocks_retry(self):
-        ws, project, mdef, path = self._report_project(
+        ws, project, mdef, path = self._minimal_report_project(
             {"projections": [{"nativeQueryRef": "Sum(Sales.Amount)"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -3119,10 +3081,8 @@ class RenameBindingsTests(unittest.TestCase):
             rename._extension_entities(project.mirror_report)
 
     def test_table_rename_bare_native_query_ref_wrapper_shaped_field_stays(self):
-        ws, project, mdef, path = self._report_project(
+        ws, project, mdef, path = self._minimal_report_project(
             {"projections": [{"nativeQueryRef": "Sum(Sales.Amount)"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -3156,10 +3116,8 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(got, "Sum(Sales.Amount)")
 
     def test_table_rename_bare_native_query_ref_dotted_field_name_stays(self):
-        ws, project, mdef, path = self._report_project(
+        ws, project, mdef, path = self._minimal_report_project(
             {"projections": [{"nativeQueryRef": "Sales.Amount.Year"}]})
-        for f in os.listdir(os.path.join(mdef, "tables")):
-            os.remove(os.path.join(mdef, "tables", f))
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Budget.tmdl"),
@@ -3863,6 +3821,26 @@ finally
 foreach (var failure in failures) Console.Error.WriteLine("FAIL: " + failure);
 return failures.Count == 0 ? 0 : 1;
 """
+
+
+class T310T0212WitnessTests(unittest.TestCase):
+    def test_minimal_report_fixture_replaces_table_cleanup_loops(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        loops = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.For)
+            and isinstance(node.iter, ast.Call)
+            and ast.unparse(node.iter.func) == "os.listdir"
+            and any(isinstance(part, ast.Constant) and part.value == "tables"
+                    for part in ast.walk(node.iter))
+        ]
+        self.assertEqual(len(loops), 0, "Found delete-all-tables fixture loops")
+        self.assertTrue(any(
+            isinstance(node, ast.FunctionDef) and node.name == "_minimal_report_project"
+            for node in ast.walk(tree)
+        ), "Missing _minimal_report_project fixture helper")
 
 
 if __name__ == '__main__':
