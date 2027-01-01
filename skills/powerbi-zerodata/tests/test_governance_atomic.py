@@ -2639,5 +2639,76 @@ class RoleStateExactWitnessTests(unittest.TestCase):
             case.doCleanups()
 
 
+class TokenHmacReuseTests(unittest.TestCase):
+    def test_incremental_hmac_index(self):
+        from pbz import dpapi, tokens
+
+        key = b"synthetic-key"
+        label = "Synthetic[Value]"
+        real_hmac = dpapi.hmac_hex
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dpapi, "read_protected", return_value=None):
+            token_map = tokens.TokenMap(tmp)
+            for i in range(1000):
+                tok = token_map.lit(label, f"v{i}", "string", "test", f"'v{i}'")
+            digest = real_hmac(key, "v999")
+            with patch.object(dpapi, "hmac_hex", wraps=real_hmac) as count:
+                for _ in range(5):
+                    self.assertIsNone(token_map.find_by_hmac(key, label, "missing"))
+                    self.assertEqual(token_map.find_by_hmac(key, label, digest), tok)
+            self.assertEqual(count.call_count, 1000)
+
+            duplicate = token_map.lit(label, "v999", "string", "other", '"v999"')
+            self.assertNotEqual(duplicate, tok)
+            self.assertEqual(token_map.find_by_hmac(key, label, digest), tok)
+            added = token_map.lit(label, "added", "string", "test", "'added'")
+            self.assertEqual(token_map.find_by_hmac(key, label, real_hmac(key, "added")), added)
+
+            failing_label = "Synthetic[Failure]"
+            early = token_map.lit(failing_label, "early", "string", "test", "'early'")
+            token_map.lit(failing_label, "fail", "string", "test", "'fail'")
+            late = token_map.lit(failing_label, "late", "string", "test", "'late'")
+
+            def hmac_for_test(secret, value):
+                if value == "fail":
+                    raise ValueError("synthetic HMAC failure")
+                return real_hmac(secret, value)
+
+            with patch.object(dpapi, "hmac_hex", side_effect=hmac_for_test) as failure:
+                early_digest = real_hmac(key, "early")
+                self.assertEqual(token_map.find_by_hmac(key, failing_label, early_digest), early)
+                failure.assert_called_once_with(key, "early")
+                for value in ("missing", "late"):
+                    with self.assertRaisesRegex(ValueError, "synthetic HMAC failure"):
+                        token_map.find_by_hmac(key, failing_label, real_hmac(key, value))
+                self.assertEqual(token_map.find_by_hmac(key, failing_label, early_digest), early)
+                self.assertEqual([call.args[1] for call in failure.call_args_list if call.args[1] == "fail"],
+                                 ["fail", "fail"])
+            self.assertIsNotNone(token_map.get(late))
+            # Retry succeeds: failed record indexes at its position, scan resumes to late.
+            self.assertEqual(token_map.find_by_hmac(key, failing_label, real_hmac(key, "late")), late)
+            # Label recheck clears failed state without indexing the record.
+            recheck_label = "Synthetic[Recheck]"
+            token_map.lit(recheck_label, "fail", "string", "test", "'fail'")
+            after = token_map.lit(recheck_label, "after", "string", "test", "'after'")
+            with patch.object(dpapi, "hmac_hex", side_effect=hmac_for_test):
+                with self.assertRaisesRegex(ValueError, "synthetic HMAC failure"):
+                    token_map.find_by_hmac(key, recheck_label, "missing")
+            for rec in token_map.data["tokens"].values():
+                if rec.get("label") == recheck_label and rec.get("value") == "fail":
+                    rec["label"] = "Synthetic[Other]"
+            self.assertEqual(token_map.find_by_hmac(key, recheck_label, real_hmac(key, "after")), after)
+            # Malformed record raises every call.
+            token_map.data["tokens"]["bad"] = "not-a-dict"
+            token_map._hmac_indexes.clear()
+            for _ in range(2):
+                with self.assertRaises(AttributeError):
+                    token_map.find_by_hmac(key, failing_label, "missing")
+            del token_map.data["tokens"]["bad"]
+            token_map._hmac_indexes.clear()
+            self.assertEqual(token_map.find_by_hmac(key, failing_label, real_hmac(key, "late")), late)
+            with patch.object(dpapi, "protect", side_effect=lambda raw: raw) as protect:
+                token_map.save()
+            self.assertEqual(set(json.loads(protect.call_args.args[0])), {"version", "next", "tokens", "keys"})
+
 if __name__ == "__main__":
     unittest.main()

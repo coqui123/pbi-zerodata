@@ -424,6 +424,36 @@ def _scaffold_token_name_cases():
 
 
 class AuthoringTests(unittest.TestCase):
+    def test_active_relationship_paths_bound_dense_search(self):
+        from time import perf_counter
+        from types import SimpleNamespace
+
+        def edge(source, target, name="r", *, both=False, active=True):
+            return SimpleNamespace(to_table=source, from_table=target, name=name, both=both, active=active)
+
+        layers = [["S"]] + [[f"L{i}A", f"L{i}B"] for i in range(19)]
+        dense = [edge(a, b) for left, right in zip(layers, layers[1:]) for a in left for b in right]
+        model = SimpleNamespace(relationships=dense)
+        started = perf_counter()
+        self.assertEqual(relate._active_paths(model, "S", "isolated"), [])
+        elapsed = perf_counter() - started
+        self.assertLess(elapsed, 0.5)
+
+        model.relationships = [edge("S", "Middle", "first", both=True), edge("Middle", "End", "second"),
+                               edge("S", "End", "inactive", active=False), edge("S", "S", "loop")]
+        with patch.object(relate, "_model", return_value=(None, model)), \
+                patch.object(relate, "_table_arg", side_effect=lambda _model, name: name):
+            for source, target, status, names in (
+                ("s", "end", "ONE", ["first", "second"]), ("Middle", "S", "ONE", ["first"]),
+                ("End", "S", "NONE", []), ("S", "s", "NONE", []),
+            ):
+                result = relate.paths(None, None, source, target)
+                self.assertEqual((result["status"], result["relationships"]), (status, names))
+            model.relationships.append(edge("Middle", "End", "second"))
+            result = relate.paths(None, None, "S", "End")
+            self.assertEqual((result["status"], result["relationships"]), ("AMBIGUOUS", []))
+            self.assertEqual(relate._active_paths(model, "S", "End"), [["first", "second"]] * 2)
+
     def setUp(self):
         self.fails = []
         orig = validate.report_author

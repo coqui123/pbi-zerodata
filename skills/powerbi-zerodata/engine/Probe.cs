@@ -17,6 +17,7 @@ public static class Probe
         else
         {
             cols = new List<ColumnMeta>();
+            var seen = new HashSet<ColumnMeta>(ReferenceEqualityComparer.Instance);
             foreach (var n in colNames)
             {
                 var parsed = Dax.ParseColRef(n);
@@ -24,7 +25,7 @@ public static class Probe
                     throw new EngineException(ErrorClass.UNKNOWN_OBJECT, "probe column not found");
                 string colName = parsed?.Column ?? n;
                 var c = conn.Meta.FindColumn(t.Name, colName) ?? throw new EngineException(ErrorClass.UNKNOWN_OBJECT, "probe column not found");
-                if (!cols.Contains(c)) cols.Add(c);
+                if (seen.Add(c)) cols.Add(c);
             }
         }
         var (rows, stats) = ColumnStats.Compute(conn, t, cols);

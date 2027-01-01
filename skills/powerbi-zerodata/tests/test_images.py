@@ -48,9 +48,16 @@ def final_push_problems(result):
     return ["nothing left to push"] if result != "NOTHING_TO_PUSH" else []
 
 
-def marks_problems(blob, outputs):
+def marks_problems(texts, outputs):
     serialized = json.dumps(outputs, ensure_ascii=False, default=str)
-    return [k for k, mark in MARKS.items() if mark in blob or mark in serialized]
+    missing = {key for key, mark in MARKS.items() if mark not in serialized}
+    if missing:
+        for text in texts:
+            missing = {key for key in missing if MARKS[key] not in text}
+            if not missing:
+                break
+            del text  # Release this file before reading the next one.
+    return [key for key in MARKS if key not in missing]
 
 
 def png(w: int, h: int, rgb=(30, 80, 160)) -> bytes:
@@ -172,11 +179,72 @@ class ImageTests(unittest.TestCase):
 
     def collect(self, result):
         self.outputs.append(result)
-        blob = ""
-        for cur, _dirs, files in os.walk(self.ws.mirror):
-            for f in files:
-                blob += text_of(os.path.join(cur, f))
-        return marks_problems(blob, self.outputs)
+        texts = (text_of(os.path.join(cur, name))
+                 for cur, _dirs, files in os.walk(self.ws.mirror) for name in files)
+        return marks_problems(texts, self.outputs)
+
+    def test_t51_14_marks_scan_single_pass_and_stops_after_all_marks(self):
+        texts = [f"prefix {mark} suffix" for mark in MARKS.values()]
+        with self.subTest(mechanism="iterator"):
+            self.assertEqual(marks_problems(iter(texts), []), list(MARKS))
+        seen = []
+
+        def unreadable_tail():
+            seen.append("read")
+            yield " ".join(texts)
+            raise OSError("synthetic unreadable tail")
+
+        with self.subTest(mechanism="unreadable tail"):
+            try:
+                problems = marks_problems(unreadable_tail(), [])
+            except OSError as exc:
+                self.fail(str(exc))
+            self.assertEqual(seen, ["read"])
+            self.assertEqual(problems, list(MARKS))
+        with self.subTest(mechanism="output serialization"):
+            self.assertEqual(marks_problems(iter(()), [{"value": texts[-1]}]), ["dax"])
+
+    def test_t51_14_collect_bounds_peak_file_text(self):
+        import gc
+        import tracemalloc
+
+        root = Path(self.ws.mirror)
+        root.mkdir()
+        for number in range(20):
+            (root / f"fixture{number}.txt").write_bytes(b"x" * (200 * 1024))
+        gc.collect()
+        tracemalloc.start()
+        try:
+            problems = self.collect(None)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(problems, [])
+        self.assertLessEqual(peak, 600 * 1024)
+
+    def test_t51_14_collect_checks_complete_marks_per_file(self):
+        root = Path(self.ws.mirror)
+        root.mkdir()
+        a, b = root / "a.txt", root / "b.txt"
+        mark = MARKS["theme"]
+        a.write_text(mark[:5], encoding="utf-8")
+        b.write_text(mark[5:], encoding="utf-8")
+        with self.subTest(case="split canary"):
+            with patch.object(os, "walk", return_value=[(str(root), [], [a.name, b.name])]):
+                self.assertEqual(self.collect(None), [])
+        b.write_text(mark, encoding="utf-8")
+        self.assertEqual(self.collect({"value": MARKS["dax"]}), ["theme", "dax"])
+
+    def test_t51_14_clean_integrity_calls_pbircheck_once(self):
+        class EndOfCleanCheck(Exception):
+            pass
+
+        with patch.object(self, "_visuals", return_value=(None,) * 8), \
+                patch.object(pbircheck, "run", return_value=[]) as run, \
+                patch(__name__ + ".text_of", side_effect=EndOfCleanCheck), \
+                self.assertRaises(EndOfCleanCheck):
+            self._integrity()
+        self.assertEqual(run.call_count, 1)
 
     def _scan_live_pull(self):
         result = mirror.pull(self.ws, self.project)
@@ -635,7 +703,8 @@ class ImageTests(unittest.TestCase):
             return {f["code"] for f in pbircheck.run(mrep, has_image=lambda n: images.present(ws, project, n), **kw)
                     if f["severity"] == "error"}
 
-        check(not {c for c in errors() if c.startswith("PBIR_IMAGE")}, f"clean mirror: {errors()}")
+        ec = errors()
+        check(not {c for c in ec if c.startswith("PBIR_IMAGE")}, f"clean mirror: {ec}")
         good_pj = text_of(pj)
         pd = load(pj)
         pd["objects"]["background"][0]["properties"]["image"] = pd["objects"]["background"][0]["properties"]["image"]["image"]

@@ -186,9 +186,10 @@ def run(ws, project, spec, mode="static"):
             pages[name] = (page, visuals)
 
     results = []
+    groups = {}
     for case in cases:
         try:
-            token = _one_case(case, pages)
+            token = _one_case(case, pages, groups)
         except PbzError:
             raise
         except (AttributeError, TypeError, KeyError, IndexError, ValueError):
@@ -210,7 +211,23 @@ def run(ws, project, spec, mode="static"):
     }
 
 
-def _one_case(case, pages) -> str:
+def _peer_fields(pages, group):
+    peer_fields = []
+    for _, peers in pages.values():
+        for peer in peers.values():
+            if not isinstance(peer, dict):
+                raise TypeError("peer")
+            pv = peer.get("visual", {})
+            if not isinstance(pv, dict):
+                raise TypeError("peer")
+            sync = pv.get("syncGroup")
+            peer_group = sync.get("groupName") if isinstance(sync, dict) else None
+            if peer_group == group:
+                peer_fields.append(_fields(pv.get("query", {})))
+    return peer_fields
+
+
+def _one_case(case, pages, groups=None) -> str:
     page, visuals = pages.get(case["page"], ({}, {}))
     root = visuals.get(case["visual"], {})
     if not isinstance(root, dict):
@@ -244,18 +261,16 @@ def _one_case(case, pages) -> str:
             group = visual.get("syncGroup", {}).get("groupName") if isinstance(visual.get("syncGroup"), dict) else None
             fields = _fields(visual.get("query", {}))
             if group:
-                peer_fields = []
-                for _, peers in pages.values():
-                    for peer in peers.values():
-                        if not isinstance(peer, dict):
-                            raise TypeError("peer")
-                        pv = peer.get("visual", {})
-                        if not isinstance(pv, dict):
-                            raise TypeError("peer")
-                        sync = pv.get("syncGroup")
-                        peer_group = sync.get("groupName") if isinstance(sync, dict) else None
-                        if peer_group == group:
-                            peer_fields.append(_fields(pv.get("query", {})))
+                try:
+                    hash(group)
+                except TypeError:
+                    peer_fields = _peer_fields(pages, group)
+                else:
+                    if groups is None:
+                        groups = {}
+                    if group not in groups:
+                        groups[group] = _peer_fields(pages, group)
+                    peer_fields = groups[group]
                 if ok:
                     if not fields or any(not field_set for field_set in peer_fields):
                         ok = False

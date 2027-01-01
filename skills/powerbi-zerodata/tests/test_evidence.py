@@ -1,4 +1,4 @@
-"""Evidence regression runner: python tests/test_evidence.py."""
+"""Evidence recovery regressions. Rotation, honesty and tip suites run separately."""
 import datetime as dt
 import json
 import os
@@ -8,21 +8,20 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_evidence_rotation import EvidenceRotationTests, REFERENCE_DAY, _FixedDate
-from test_evidence_honesty import EvidenceHonestyTests
-from test_followup_graph import EvidenceTipTests
+import test_evidence_rotation as _rotation
+import test_followup_graph as _graph
 from pbz import evidence
 from pbz.checks import LEDGER_DAYS
 from pbz.common import PbzError
 
 
-EXPIRED_TS = (REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS + 1)).isoformat() + "T00:00:00"
+EXPIRED_TS = (_rotation.REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS + 1)).isoformat() + "T00:00:00"
 
 
-class RecoveryTests(EvidenceTipTests):
+class RecoveryTests(_graph.EvidenceTipTests):
     def setUp(self):
         super().setUp()
-        clock = patch.object(evidence.dt, "date", _FixedDate)
+        clock = patch.object(evidence.dt, "date", _rotation._FixedDate)
         clock.start()
         self.addCleanup(clock.stop)
 
@@ -71,7 +70,7 @@ class RecoveryTests(EvidenceTipTests):
         self.assertNotIn("pending", json.loads(Path(self.anchor).read_text()))
 
     def test_authentic_but_ineligible_pending_is_preserved(self):
-        for ts in (REFERENCE_DAY.isoformat() + "T00:00:00", None):
+        for ts in (_rotation.REFERENCE_DAY.isoformat() + "T00:00:00", None):
             with self.subTest(ts=ts):
                 path = self.pending([self.expired_record("a", ts=ts)], self._mac("a"))[0]
                 before = Path(path).read_bytes(), Path(self.anchor).read_bytes()
@@ -89,9 +88,9 @@ class RecoveryTests(EvidenceTipTests):
                 self.assertEqual(json.loads(Path(self.anchor).read_text()), {"anchor": self._mac("b")})
 
     def test_interrupted_future_prune_recovers_using_supplied_cutoff(self):
-        future = REFERENCE_DAY + dt.timedelta(days=LEDGER_DAYS + 30)
+        future = _rotation.REFERENCE_DAY + dt.timedelta(days=LEDGER_DAYS + 30)
         path = os.path.join(self.segs, "0001.jsonl")
-        self._write(path, self.expired_record("a", ts=REFERENCE_DAY.isoformat() + "T00:00:00"))
+        self._write(path, self.expired_record("a", ts=_rotation.REFERENCE_DAY.isoformat() + "T00:00:00"))
         with patch.object(evidence.os, "remove", side_effect=PermissionError("interrupted")):
             with self.assertRaises(PbzError):
                 evidence._prune(self.ws, today=future)
@@ -102,8 +101,8 @@ class RecoveryTests(EvidenceTipTests):
         self.assertEqual(json.loads(Path(self.anchor).read_text()), {"anchor": self._mac("a")})
 
     def test_interrupted_earlier_prune_preserves_retained_segment(self):
-        wall_cutoff = REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS)
-        earlier = REFERENCE_DAY - dt.timedelta(days=30)
+        wall_cutoff = _rotation.REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS)
+        earlier = _rotation.REFERENCE_DAY - dt.timedelta(days=30)
         cutoff = earlier - dt.timedelta(days=LEDGER_DAYS)
         old = os.path.join(self.segs, "0001.jsonl")
         retained = os.path.join(self.segs, "0002.jsonl")
@@ -123,7 +122,7 @@ class RecoveryTests(EvidenceTipTests):
         self.assertEqual(pending.get("cutoff"), cutoff.isoformat())
 
     def test_recorded_earlier_cutoff_refuses_wall_clock_expired_pending(self):
-        cutoff = REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS)
+        cutoff = _rotation.REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS)
         path = self.pending([self.expired_record("a", ts=(cutoff - dt.timedelta(days=1)).isoformat() + "T00:00:00")],
                             self._mac("a"))[0]
         index = json.loads(Path(self.anchor).read_text())

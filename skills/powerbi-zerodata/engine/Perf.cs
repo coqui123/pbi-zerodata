@@ -23,7 +23,6 @@ public static class Perf
         "DirectQueryEnd", "AggregateTableRewriteQuery", "DAXQueryPlan",
     };
 
-    static readonly Regex RecordsRx = new(@"#Records\s*=\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     sealed class Sample
     {
@@ -434,10 +433,10 @@ public static class Perf
         if (plan != null)
         {
             sample.HasPlan = true;
-            sample.CallbackOps = CountToken(plan, "CallbackDataID");
-            sample.SpoolOps = CountToken(plan, "Spool_Iterator");
-            sample.CrossOps = CountToken(plan, "CrossApply");
-            sample.LargeOps = LargeSpools(plan);
+            sample.CallbackOps = PlanScan.CountToken(plan, "CallbackDataID");
+            sample.SpoolOps = PlanScan.CountToken(plan, "Spool_Iterator");
+            sample.CrossOps = PlanScan.CountToken(plan, "CrossApply");
+            sample.LargeOps = PlanScan.LargeSpools(plan);
         }
         foreach (var h in hits) h.Text = "";
         return sample;
@@ -522,28 +521,6 @@ public static class Perf
     static bool HasCallback(string text)
         => text.Contains("CallbackDataID", StringComparison.OrdinalIgnoreCase)
            || text.Contains("EncodeCallback", StringComparison.OrdinalIgnoreCase);
-
-    static int CountToken(string text, string token)
-        => Regex.Matches(text, Regex.Escape(token), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Count;
-
-    /// <summary>A spool is large when <see cref="Buckets.Count"/> of its record count is 1k-9k or 10k+. The count is not emitted.</summary>
-    static int LargeSpools(string text)
-    {
-        int n = 0;
-        foreach (var line in text.Split('\n'))
-        {
-            if (line.IndexOf("Spool", StringComparison.OrdinalIgnoreCase) < 0) continue;
-            bool large = false;
-            foreach (Match m in RecordsRx.Matches(line))
-            {
-                if (!long.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out long records)) continue;
-                string band = Buckets.Count(records);
-                if (band is "1k-9k" or "10k+") large = true;
-            }
-            if (large) n++;
-        }
-        return n;
-    }
 
     static void ClearCache(TOM.Server server, string databaseId)
     {
