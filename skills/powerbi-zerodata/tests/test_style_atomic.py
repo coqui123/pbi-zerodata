@@ -181,6 +181,51 @@ class StyleAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
+    def _second_canvas_page(self, project, *, malformed=False):
+        pages = Path(project.mirror_report, "definition", "pages")
+        second = pages / "p2" / "page.json"
+        _write(second, "{" if malformed else
+               '{"name": "p2", "displayName": "Another", "width": 1280, "height": 720}')
+        _write(pages / "pages.json", '{"pageOrder": ["p1", "p2"]}')
+        return {pages / "p1" / "page.json", second}
+
+    def test_canvas_all_refuses_later_malformed_page(self):
+        ws, project = self._project()
+        self._second_canvas_page(project, malformed=True)
+        before = _bytes(ws.mirror)
+        with patch.object(common, "write_text", side_effect=AssertionError("write before preflight")):
+            with self.assertRaises(PbzError) as caught:
+                style.run_canvas(ws, project, sets=["background.color=#123456"], all_=True)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertIn("p2/page.json", caught.exception.detail)
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_canvas_all_later_write_rolls_back(self):
+        ws, project = self._project()
+        targets = self._second_canvas_page(project)
+        before = _bytes(ws.mirror)
+        landed = set()
+        at_fault = []
+        real = common.write_text
+
+        def interrupt(path, *args, **kwargs):
+            path = Path(path)
+            if path in targets and path not in landed and landed and not at_fault:
+                at_fault.append(path)
+                raise OSError("injected later canvas write")
+            real(str(path), *args, **kwargs)
+            if path in targets:
+                self.assertNotEqual(path.read_bytes(), before[os.path.relpath(path, ws.mirror)])
+                landed.add(path)
+
+        with patch.object(common, "write_text", interrupt), self.assertRaises(PbzError) as caught:
+            style.run_canvas(ws, project, sets=["background.color=#123456"], all_=True)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(landed), 1)
+        self.assertEqual(at_fault, list(targets - landed))
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
     def test_show_only_is_read_only(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)

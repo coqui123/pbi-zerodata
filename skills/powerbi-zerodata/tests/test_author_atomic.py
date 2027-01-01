@@ -227,6 +227,58 @@ class AuthorAtomicTests(unittest.TestCase):
                     with self.subTest(operation=operation, position=position, mode=mode):
                         self._assert_rollback(operation, position, prestate, mode=mode)
 
+    def test_page_and_visual_commit_once(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        pages = Path(project.mirror_report, "definition", "pages")
+        with patch.object(author, "commit_bytes", wraps=common.commit_bytes) as commit:
+            page = author.add_page(ws, project, "Later", after="Page")
+        commit.assert_called_once()
+        pid = page["id"]
+        page_path = pages / pid / "page.json"
+        metadata = pages / "pages.json"
+        doc = json.loads(page_path.read_bytes())
+        self.assertEqual((doc["name"], doc["displayName"]), (pid, "Later"))
+        self.assertEqual(json.loads(metadata.read_bytes())["pageOrder"], ["p1", pid])
+        self._assert_changed_paths(ws, before, page, page_path, metadata)
+
+        before = _bytes(ws.mirror)
+        with patch.object(author, "commit_bytes", wraps=common.commit_bytes) as commit:
+            visual = author.add_visual(ws, project, "VizAbc", "Later", ["[M]"])
+        commit.assert_called_once()
+        path = pages / pid / "visuals" / visual["id"] / "visual.json"
+        report = pages.parent / "report.json"
+        doc = json.loads(path.read_bytes())
+        self.assertEqual(doc["name"], visual["id"])
+        self.assertEqual(doc["visual"]["visualType"], "VizAbc")
+        projections = doc["visual"]["query"]["queryState"]["Values"]["projections"]
+        self.assertEqual([p["queryRef"] for p in projections], ["Sales.M"])
+        self.assertIn(doc["visual"]["visualType"], json.loads(report.read_bytes())["publicCustomVisuals"])
+        self._assert_changed_paths(ws, before, visual, path, report)
+
+    def _assert_changed_paths(self, ws, before, result, *expected):
+        after = _bytes(ws.mirror)
+        changed = {rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)}
+        self.assertEqual(changed, {os.path.relpath(path, ws.mirror) for path in expected})
+        self.assertEqual(changed, {os.path.normpath(rel) for rel in result["files"]})
+
+    def test_author_retries_after_rollback(self):
+        for operation, prestate in (("add_page", "page-existing"), ("add_visual", "public-contract")):
+            with self.subTest(operation=operation):
+                ws, project = self._project()
+                before = _bytes(ws.mirror)
+                fault = _WriteFault(at=2, persistent=False, record=(operation, prestate))
+                with patch.object(common, "write_text", fault), self.assertRaises(PbzError) as caught:
+                    self._add_operation(operation, ws, project)
+                self.assertEqual(caught.exception.code, "FAILED")
+                self._assert_fired(fault, 2)
+                self.assertEqual(_bytes(ws.mirror), before)
+                result = self._add_operation(operation, ws, project)
+                files = [Path(ws.mirror, rel) for rel in result["files"]]
+                self.assertEqual(len(files), 2)
+                self.assertTrue(all(path.is_file() for path in files))
+                self._assert_changed_paths(ws, before, result, *files)
+
     def test_page_fail_once_rolls_back(self):
         self._assert_rollback("add_page", 1, "page-existing", mode="fail-once")
 
@@ -245,6 +297,85 @@ class ZRollbackCensus(unittest.TestCase):
                                 for operation, _, _, mode in ROLLBACK_REGISTRY),
                             "missing fail-once author rollback")
 
+
+
+class T185WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_author_atomic.py": {
+                "test_page_and_visual_commit_once": (
+                    'author.add_page',
+                    'author.add_visual',
+                    'commit_bytes',
+                ),
+            },
+            "test_bookmarks_atomic.py": {
+                "test_bookmark_add_and_remove_commit_once": (
+                    'bookmarks.add',
+                    'bookmarks.remove',
+                    'commit_bytes',
+                ),
+            },
+            "test_bpafix_atomic.py": {
+                "test_fix_commit_matches_dry_run": (
+                    'fix.run',
+                    'dry_run=True',
+                    'commit_bytes',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
+
+class T187WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_author_atomic.py": {
+                "test_author_retries_after_rollback": (
+                    '_add_operation',
+                    'add_page',
+                    'add_visual',
+                    '_WriteFault',
+                ),
+            },
+            "test_bookmarks_atomic.py": {
+                "test_bookmark_retries_after_rollback": (
+                    'bookmarks.add',
+                    'bookmarks.remove',
+                    '_assert_rollback',
+                ),
+            },
+            "test_bpafix_atomic.py": {
+                "test_fix_retries_after_rollback": (
+                    'fix.run',
+                    'dry_run=True',
+                    '_second_write_failure',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
 
 if __name__ == "__main__":
     unittest.main()

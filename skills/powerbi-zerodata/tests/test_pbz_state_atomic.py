@@ -71,7 +71,7 @@ def allocation_pull(root, private, name, barrier=None, kill=False):
         os._exit(77)
 
     def crash_while_locked(*args):
-        os._exit(78)
+        os._exit(78 if locked else 79)
 
     with patch.object(tokens, "WorkspaceLock", ObservedLock, create=True), \
             patch.object(tokens.TokenMap, "__init__", slow_load):
@@ -95,6 +95,46 @@ def lock_worker(private, ready, completed, output, hold):
         else:
             output.put("acquired-after-holder")
             completed.set()
+
+
+def _synthetic_token_protection():
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    if os.name != "nt":
+        # Spawned workers use real persistence and locks with synthetic data.
+        stack.enter_context(patch.object(tokens.dpapi, "protect", side_effect=lambda data: data))
+        stack.enter_context(patch.object(tokens.dpapi, "unprotect", side_effect=lambda data: data))
+    return stack
+
+
+def _synthetic_allocation_pull(root, private, name):
+    with _synthetic_token_protection():
+        allocation_pull(root, private, name)
+
+
+def _paused_waiver_save(root, payload, ready, resume):
+    ws = Workspace(root)
+    path = Path(ws.pbz_dir, "audit", "waivers.json")
+    real = os.replace
+
+    def hold(source, destination):
+        if Path(destination) == path:
+            if json.loads(Path(source).read_bytes()) != payload:
+                raise AssertionError("replacement source is not the complete new payload")
+            ready.set()
+            if not resume.wait(15):
+                raise TimeoutError("replacement was not released")
+        return real(source, destination)
+
+    with patch("os.replace", hold):
+        audit._save_json(ws, ("audit", "waivers.json"), payload)
+
+
+def _read_waiver_after_death(root, expected):
+    actual = audit._load_json(Workspace(root), ("audit", "waivers.json"), None)
+    if actual != expected:
+        raise AssertionError(f"expected {expected!r}, got {actual!r}")
 
 
 class StateAtomicTests(unittest.TestCase):
@@ -429,6 +469,137 @@ class StateAtomicTests(unittest.TestCase):
             text = Path(os.path.join(ws.mirror, *rel.split("/"))).read_text(encoding="utf-8")
             self.assertEqual(mirror._detokenize(rel, text, tm)[0].encode(),
                              Path(mirror._real_path(ws, rel)).read_bytes())
+
+    def test_allocation_recovers_after_crash_while_locked(self):
+        root, private = self._allocation_projects()
+        ctx = multiprocessing.get_context("spawn")
+        crashed = self._start_process(ctx.Process(
+            target=allocation_pull, args=(root, private, "A", None, "locked"),
+        ))
+        self._join_process(crashed, 78)
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
+            ws = Workspace(root)
+            self.assertFalse(Path(ws.mirror, "A.SemanticModel").exists())
+            with patch.object(mirror.desktop, "find_instance", return_value=None):
+                recovered = mirror.recover(ws, ws.project("A"))
+            self.assertEqual(recovered["result"], "RECOVERED")
+            for name in ("B", "A"):
+                child = self._start_process(ctx.Process(
+                    target=_synthetic_allocation_pull, args=(root, private, name),
+                ))
+                self._join_process(child)
+            with _synthetic_token_protection():
+                tm = tokens.TokenMap(ws.private)
+            for name in ("A", "B"):
+                rel = f"{name}.SemanticModel/definition/tables/T.tmdl"
+                text = Path(ws.mirror, rel).read_text(encoding="utf-8")
+                self.assertTrue(tokens.TOKEN_RE.search(text))
+                detokenized, unknown = mirror._detokenize(rel, text, tm)
+                self.assertFalse(unknown)
+                self.assertEqual(detokenized.encode(), Path(mirror._real_path(ws, rel)).read_bytes())
+
+    def test_checked_read_during_atomic_waiver_replacements(self):
+        from concurrent.futures import Future
+        from threading import Event, Thread
+
+        parts = ("audit", "waivers.json")
+        path = Path(self.ws.pbz_dir, *parts)
+        payloads = ({"a": {"reason": "old" * 4096}, "shared": {"reason": "one"}},
+                    {"b": {"reason": "new" * 8192}, "shared": {"reason": "two"}})
+        audit._save_json(self.ws, parts, payloads[0])
+        phases = [(Event(), Event(), Event()) for _ in range(8)]
+        real = os.replace
+        current = 0
+
+        def hold(source, destination):
+            if Path(destination) == path:
+                ready, resume, _done = phases[current]
+                ready.set()
+                if not resume.wait(5):
+                    raise TimeoutError("reader did not release replacement")
+            return real(source, destination)
+
+        def publish():
+            nonlocal current
+            for current, (_ready, _resume, done) in enumerate(phases):
+                audit._save_json(self.ws, parts, payloads[(current + 1) % 2])
+                done.set()
+
+        finished = Future()
+
+        def writer():
+            try:
+                publish()
+            except BaseException as exc:
+                finished.set_exception(exc)
+            else:
+                finished.set_result(None)
+
+        observed = 0
+        worker = Thread(target=writer, daemon=True)
+        with patch("os.replace", hold):
+            worker.start()
+            try:
+                for index, (ready, resume, done) in enumerate(phases):
+                    self.assertTrue(ready.wait(5), "writer did not prepare replacement")
+                    self.assertEqual(audit._load_json(self.ws, parts, None), payloads[index % 2])
+
+                    def publish_during_read(_path):
+                        # Land between the checked stat and open, before a reader can
+                        # hold a Windows handle that prevents replacement.
+                        resume.set()
+                        self.assertTrue(done.wait(5), "writer did not publish replacement")
+
+                    with patch.object(common, "_read_checked_hook", publish_during_read):
+                        try:
+                            result = read_checked(path, root=self.ws.root)
+                        except PbzError as exc:
+                            # The checked reader can refuse an observed identity change.
+                            self.assertEqual(exc.code, "UNSAFE_PATH")
+                        else:
+                            self.assertIn(json.loads(result), payloads)
+                    self.assertTrue(done.is_set())
+                    self.assertEqual(audit._load_json(self.ws, parts, None), payloads[(index + 1) % 2])
+                    observed += 1
+            finally:
+                for _ready, resume, _done in phases:
+                    resume.set()
+                worker.join(10)
+                self.assertFalse(worker.is_alive(), "waiver writer did not exit")
+        finished.result(timeout=0)
+        self.assertEqual(observed, len(phases))
+
+    def test_kill_after_waiver_temp_preparation(self):
+        ctx = multiprocessing.get_context("spawn")
+        parts = ("audit", "waivers.json")
+        path = Path(self.ws.pbz_dir, *parts)
+        old = {"old": {"reason": "committed"}}
+        new = {"new": {"reason": "prepared"}}
+        for expected in (None, old):
+            with self.subTest(existing=expected is not None):
+                if expected is not None:
+                    audit._save_json(self.ws, parts, old)
+                before = path.read_bytes() if expected is not None else None
+                ready, resume = ctx.Event(), ctx.Event()
+                child = self._start_process(ctx.Process(
+                    target=_paused_waiver_save, args=(self.ws.root, new, ready, resume),
+                ))
+                try:
+                    self.assertTrue(ready.wait(10), "writer did not prepare temporary payload")
+                    child.kill()
+                    child.join(5)
+                    self.assertFalse(child.is_alive())
+                    self.assertNotEqual(child.exitcode, 0)
+                    reader = self._start_process(ctx.Process(
+                        target=_read_waiver_after_death, args=(self.ws.root, expected),
+                    ))
+                    self._join_process(reader)
+                    if before is None:
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(path.read_bytes(), before)
+                finally:
+                    self._cleanup_process(child)
 
     def test_governance_allocator_lock_wraps_load_allocate_save(self):
         active = []
@@ -1507,6 +1678,73 @@ class T310T159WitnessTests(unittest.TestCase):
         ]
         self.assertEqual(len(bare_reads), 0, f"Bare open(...).read() lines {bare_reads}")
 
+
+
+class T157WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_pbz_state_atomic.py": {
+                "test_allocation_recovers_after_crash_while_locked": (
+                    'allocation_pull',
+                    'locked',
+                    '78',
+                    'mirror.recover',
+                    'mirror._detokenize',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
+
+class T158WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_pbz_state_atomic.py": {
+                "test_checked_read_during_atomic_waiver_replacements": (
+                    'audit._save_json',
+                    'audit._load_json',
+                    'read_checked',
+                    'observed',
+                ),
+                "test_kill_after_waiver_temp_preparation": (
+                    '_paused_waiver_save',
+                    '_read_waiver_after_death',
+                    '.kill',
+                    'ready.wait',
+                ),
+                "_paused_waiver_save": (
+                    'audit._save_json',
+                    'os.replace',
+                    'read_bytes',
+                ),
+                "_read_waiver_after_death": (
+                    'audit._load_json',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
 
 if __name__ == "__main__":
     unittest.main()

@@ -468,14 +468,23 @@ class InstallerTransactionTests(unittest.TestCase):
     def test_interrupting_ownership_record_write_preserves_original_bytes(self):
         self._interrupt_settings_transaction(True)
 
-    def _interrupt_settings_transaction(self, ownership):
+    def test_interrupted_settings_and_ownership_reconcile_on_retry(self):
+        for ownership in (False, True):
+            with self.subTest(ownership=ownership):
+                self._interrupt_settings_transaction(ownership, verify_recovery=True)
+
+    def _interrupt_settings_transaction(self, ownership, *, verify_recovery=False):
         inst = self.inst
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, 'settings.json')
+            host = {"hostSetting": {"enabled": True}, "permissions": {"deny": ["Read(host-only)"]}}
+            if verify_recovery:
+                path.write_text(json.dumps(host), encoding="utf-8")
             inst.settings_step(str(path), 'codex', False, False)
             record = Path(str(path) + '.pbz-owned.json')
             target = record if ownership else path
-            before = target.read_bytes()
+            before_settings, before_record = path.read_bytes(), record.read_bytes()
+            before = before_record if ownership else before_settings
             original = inst.atomic_text
             def interrupt(dest, text, what_if=False):
                 if str(dest) == str(target):
@@ -489,6 +498,34 @@ class InstallerTransactionTests(unittest.TestCase):
             with patch.object(inst, 'atomic_text', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
                 inst.settings_step(str(path), 'claude', False, False, denies=True)
             self.assertEqual(target.read_bytes(), before)
+
+            if verify_recovery:
+                interrupted_settings = path.read_bytes()
+                self.assertEqual(record.read_bytes(), before_record)
+                interrupted = json.loads(interrupted_settings)
+                self.assertEqual(interrupted["hostSetting"], host["hostSetting"])
+                old_settings = json.loads(before_settings)
+                if ownership:
+                    self.assertNotEqual(interrupted, old_settings)
+                else:
+                    self.assertEqual(interrupted_settings, before_settings)
+
+                inst.settings_step(str(path), "claude", False, False, denies=True)
+                recovered = json.loads(path.read_bytes())
+                self.assertEqual(recovered["hostSetting"], host["hostSetting"])
+                self.assertNotEqual(recovered, old_settings)
+                if ownership:
+                    self.assertEqual(recovered, interrupted)
+                owned = json.loads(record.read_bytes())
+                host_denies = set(host["permissions"]["deny"])
+                current_denies = set(recovered["permissions"]["deny"])
+                self.assertTrue(host_denies <= current_denies)
+                self.assertEqual(set(owned["denies"]["additions"]), current_denies - host_denies)
+                self.assertFalse(Path(str(path) + ".pbz-txn.json").exists())
+                inst.settings_step(str(path), "claude", False, uninstall=True, denies=True)
+                self.assertEqual(json.loads(path.read_bytes()), host)
+                self.assertFalse(record.exists())
+                self.assertFalse(Path(str(path) + ".pbz-txn.json").exists())
 
     def test_malformed_rule_markers_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3928,6 +3965,38 @@ def selected_tests(argv):
     if "--output-budget" in argv:
         return ("OutputBudgetTests", "GitHookTests", "InstallerTransactionTests")
     return None
+
+
+
+class T088WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_mcp.py": {
+                "test_interrupted_settings_and_ownership_reconcile_on_retry": (
+                    '_interrupt_settings_transaction',
+                    'False',
+                    'True',
+                ),
+                "_interrupt_settings_transaction": (
+                    'inst.settings_step',
+                    'record.read_bytes',
+                    'path.read_bytes',
+                    'uninstall=True',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
 
 
 if __name__ == "__main__":

@@ -451,6 +451,35 @@ class PolicyAtomicTests(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertEqual(list(Path(self.tmp.name).glob("*.pbz-tmp")), [])
 
+    def test_replace_failure_leaves_first_policy_absent(self):
+        path = Path(self.ws.policy_path)
+        self.assertFalse(path.exists())
+        real = os.replace
+        prepared = []
+        candidate = {"version": 1, "disclosure": "strict"}
+
+        def interrupt(source, destination):
+            if Path(destination) == path:
+                prepared.append(json.loads(Path(source).read_bytes()))
+                raise OSError("injected first policy replacement failure")
+            return real(source, destination)
+
+        with patch("os.replace", interrupt), self.assertRaisesRegex(OSError, "injected first policy"):
+            policy.save(self.ws, candidate)
+        self.assertEqual(prepared, [candidate])
+        self.assertFalse(path.exists())
+        self.assertEqual(list(Path(self.ws.pbz_dir).rglob("*.pbz-tmp")), [])
+
+    def test_zero_progress_preserves_existing_policy(self):
+        policy.save(self.ws, {"version": 1, "disclosure": "shape"})
+        path = Path(self.ws.policy_path)
+        before = path.read_bytes()
+        with patch("os.write", return_value=0) as stalled, self.assertRaises(OSError):
+            policy.save(self.ws, {"version": 1, "disclosure": "strict"})
+        stalled.assert_called()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(Path(self.ws.pbz_dir).rglob("*.pbz-tmp")), [])
+
     def test_tighten_round_trip(self):
         policy.save(self.ws, dict(policy.DEFAULT))
         added = policy.tighten(self.ws, deny=["**/*.secret"])
