@@ -12615,6 +12615,9 @@ class CiRegistrationTests(unittest.TestCase):
         from importlib import import_module
 
         modules = ('test_evidence', 'test_evidence_rotation', 'test_evidence_honesty', 'test_followup_graph')
+        for module in modules[1:]:
+            with self.subTest(suite=module):
+                self.assertEqual(sum(e['argv'] == [f'tests/{module}.py'] for e in self.entries), 1)
 
         def identities(suite):
             for case in suite:

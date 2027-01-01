@@ -401,7 +401,7 @@ class EvidenceHonestyTests(unittest.TestCase):
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(data)
 
-        def run(reference, unsafe, foreign):
+        def run(reference, unsafe, foreign, expect_fallback=False):
             self.accepts.clear()
             self.packets.clear()
             check_name = "_chain_macs" if unsafe else "_accepted_macs"
@@ -435,6 +435,8 @@ class EvidenceHonestyTests(unittest.TestCase):
                         info = real_append(ws, entries)
                 else:
                     info = real_append(ws, entries)
+                if expect_fallback:
+                    self.assertIsNone(info)
                 if not reference:
                     intervene(ws)
                     return info
@@ -459,6 +461,9 @@ class EvidenceHonestyTests(unittest.TestCase):
         cases.extend(("clean", True, False, unsafe, "none") for unsafe in (False, True))
         cases.extend(("unterminated", migrated, rotate, unsafe, "none")
                      for migrated, rotate, unsafe in product((False, True), repeat=3))
+        cases.extend((fixture, True, rotate, unsafe, "none")
+                     for fixture, rotate in (("prune-anchor", False), ("blank-suffix", True))
+                     for unsafe in (False, True))
         cases.extend(("clean", False, rotate, False, foreign)
                      for foreign, rotate in (("append", False), ("prune", False), ("rotation", False)))
         with patch.object(evidence.dt, "date", FixedDate), \
@@ -473,7 +478,14 @@ class EvidenceHonestyTests(unittest.TestCase):
                         path.write_text(row + "\n", encoding="utf-8")
                         with patch("pbz.cli._is_human", return_value=True):
                             self.assertEqual(evidence.migrate_legacy(self.ws)["result"], "MIGRATED")
-                        real_append(self.ws, [json.loads(row)])
+                        if fixture == "blank-suffix":
+                            path.write_bytes(path.read_bytes() + b" " * 512 + b"\n")
+                        else:
+                            real_append(self.ws, [json.loads(row)])
+                    if fixture == "prune-anchor":
+                        segment = state / "evidence.d/0001.jsonl"
+                        segment.parent.mkdir(exist_ok=True)
+                        segment.write_bytes(b"\n")
                     if fixture == "unterminated":
                         path.write_bytes(path.read_bytes().removesuffix(b"\n"))
                     elif fixture == "unsafe-history":
@@ -499,9 +511,14 @@ class EvidenceHonestyTests(unittest.TestCase):
                     with ExitStack() as stack:
                         if rotate:
                             stack.enter_context(patch.object(evidence, "LOG_CAP", path.stat().st_size + 10))
-                        reference = run(True, unsafe, foreign)
+                        if fixture == "prune-anchor":
+                            # Migration skips blank segments. Give this one a synthetic age
+                            # so the real prune writes the retained genesis anchor.
+                            stack.enter_context(patch.object(evidence, "_newest_day", return_value="2020-01-02"))
+                        expect_fallback = fixture in ("prune-anchor", "blank-suffix")
+                        reference = run(True, unsafe, foreign, expect_fallback)
                         restore(initial)
-                        actual = run(False, unsafe, foreign)
+                        actual = run(False, unsafe, foreign, expect_fallback)
                     self.assertEqual(actual, reference)
                     out, handoffs, packets, files, intervened = reference
                     if fixture in ("active-junk", "invalid-link"):
@@ -510,13 +527,14 @@ class EvidenceHonestyTests(unittest.TestCase):
                     else:
                         self.assertEqual(len(packets), 1)
                         self.assertEqual(intervened, [foreign])
-                        if fixture in ("prune", "pending-prune") or foreign == "prune":
+                        if fixture in ("prune", "pending-prune", "prune-anchor") or foreign == "prune":
                             self.assertIn(Path("evidence.chain.json"), files)
                             self.assertNotIn(Path("evidence.d/0001.jsonl"), files)
                         if rotate or foreign == "rotation":
                             self.assertIn(Path("evidence.d/0001.jsonl"), files)
                         accepted = (fixture not in ("legacy", "active-array", "active-unchained",
-                                                    "segment-junk", "segment-array", "segment-unchained")
+                                                    "segment-junk", "segment-array", "segment-unchained",
+                                                    "blank-suffix")
                                     and (fixture != "unterminated" or migrated or rotate))
                         self.assertEqual(len(handoffs), int(accepted and not unsafe))
                         stage = "UNSAFE_ACCEPTED" if unsafe else "HUMAN_ACCEPTED"
