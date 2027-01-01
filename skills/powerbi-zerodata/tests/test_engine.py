@@ -458,8 +458,16 @@ class Env:
 
 def _tree_manifest(root: Path) -> dict[str, str]:
     """Fingerprint every file in a source tree, including existing build outputs."""
-    return {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in root.rglob("*") if path.is_file()}
+    manifest = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                digest.update(chunk)
+        manifest[path.relative_to(root).as_posix()] = digest.hexdigest()
+    return manifest
 
 
 def _manifest_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:

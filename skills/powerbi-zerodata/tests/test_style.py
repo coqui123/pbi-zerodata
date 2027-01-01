@@ -347,7 +347,8 @@ def _main() -> int:
         refused(style.encode, "numeric", raw=raw, model=None, code="BAD_REQUEST")
 
     # ---------------------------------------------------------------- checks and push
-    check(not pbircheck.run(project.mirror_report), f"formatted report fails checks: {pbircheck.run(project.mirror_report)}")
+    findings = pbircheck.run(project.mirror_report)
+    check(not findings, f"formatted report fails checks: {findings}")
     card_path = path(card)
     with _preserved_bytes(card_path) as original:
         with open(card_path, encoding="utf-8") as fh:
@@ -1789,8 +1790,8 @@ def _main() -> int:
         _shutil.rmtree(os.path.dirname(mpath4(vid)), ignore_errors=True)
     check(not [f for f in validate.run_mirror(ws4, project4) if f["severity"] == "error"],
           f"N-06 edited fixture fails mirror validation: {validate.run_mirror(ws4, project4)}")
-    check(not pbircheck.run(project4.mirror_report),
-          f"N-06 edited fixture fails checks: {pbircheck.run(project4.mirror_report)}")
+    findings = pbircheck.run(project4.mirror_report)
+    check(not findings, f"N-06 edited fixture fails checks: {findings}")
     pre = mirror.preflight(ws4, project4)
     check(pre.get("result") == "PREFLIGHT_OK", f"N-06 preflight: {pre.get('result')}")
     check(CANARY not in json.dumps(pre), "N-06 canary in preflight diagnostics")
