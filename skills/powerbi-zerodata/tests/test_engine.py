@@ -9570,6 +9570,9 @@ class ChecksInitializationPins(unittest.TestCase):
         self.assertIn('switch (kind)', run_one)
         self.assertEqual(run_one.count('case "equal":'), 1)
         self.assertIn('Equal(chk, where, res, conn, vault, reveal, allow, index, ctx);', run_one)
+        # Negative pin: every vault/allow mention is in the known consumer chain.
+        self.assertEqual(source.count("vault"), 11)
+        self.assertEqual(source.count("allow"), 17)
         equal = source.split("static void Equal(", 1)[1].split("\n    }", 1)[0]
         self.assertIn('var by = J.StrList(chk, "by") ?? new List<string>();', equal)
         self.assertRegex(equal, r"(?s)if \(by.Count == 0\).*?return;.*?if \(!ctx.Strict\)\s*\{[^}]*GroupFactory\(")
