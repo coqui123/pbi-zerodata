@@ -434,6 +434,21 @@ def budget_status(ws, kind: str) -> dict:
         return {"used_today": used, "limit": limit, "remaining": max(0, limit - used)}
 
 
+
+def reset_budget(ws, kind: str) -> dict:
+    if not isinstance(kind, str) or kind not in DAILY:
+        raise PbzError("BAD_REQUEST", "unknown budget kind")
+    budgets = policy_mod.load(ws).get("budgets", {})
+    with _StateLock(ws):
+        st = _load_state(ws)
+        _counter(st, kind)
+        key, default = DAILY[kind]
+        limit = int(budgets.get(key, default))
+        st[kind] = 0
+        _save_state(ws, st)
+        return {"used_today": 0, "limit": limit, "remaining": limit}
+
+
 def _literal_values(toks) -> set[str]:
     """Canonical literal extraction shared by every accounting path.
 
