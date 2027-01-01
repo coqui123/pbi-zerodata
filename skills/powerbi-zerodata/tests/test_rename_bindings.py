@@ -2996,15 +2996,14 @@ class RenameBindingsTests(unittest.TestCase):
     def test_extension_inventory_symlink_escape_refused(self):
         ws, project, mdef, path = self._report_project({"refs": []})
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
-        outside = Path(tempfile.mkdtemp()) / "outside-ext.json"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        outside = Path(tmp.name) / "outside-ext.json"
         outside.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [{"name": "Margin", "expression": "1"}]}]}))
-        self.addCleanup(lambda: outside.unlink(missing_ok=True))
         self._symlink_or_skip(ext_path, outside)
-        try:
-            self._assert_refused(ws, "UNSAFE_PATH", lambda: rename.rename(ws, project, "measure", "Keep", "Margin"))
-        finally:
-            outside.unlink(missing_ok=True)
+        self.addCleanup(ext_path.unlink, missing_ok=True)
+        self._assert_refused(ws, "UNSAFE_PATH", lambda: rename.rename(ws, project, "measure", "Keep", "Margin"))
 
     def test_extension_inventory_broken_path_refuses(self):
         import shutil
@@ -3027,7 +3026,10 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"refs": []})
         d = Path(project.mirror_report, "definition")
         shutil.rmtree(d)
-        self._symlink_or_skip(d, Path(tempfile.mkdtemp()), target_is_directory=True)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._symlink_or_skip(d, Path(tmp.name), target_is_directory=True)
+        self.addCleanup(d.unlink, missing_ok=True)
         with self.assertRaises(PbzError) as ctx:
             rename._extension_entities(project.mirror_report)
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
@@ -3037,7 +3039,10 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"refs": []})
         rd = Path(project.mirror_report)
         shutil.rmtree(rd)
-        self._symlink_or_skip(rd, Path(tempfile.mkdtemp()) / "missing-target", target_is_directory=True)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._symlink_or_skip(rd, Path(tmp.name) / "missing-target", target_is_directory=True)
+        self.addCleanup(rd.unlink, missing_ok=True)
         with self.assertRaises(PbzError) as ctx:
             rename._extension_entities(str(rd))
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
@@ -3082,6 +3087,66 @@ class RenameBindingsTests(unittest.TestCase):
                 self.assertEqual(result.skipped, [])
                 self.assertFalse(result.wasSuccessful())
                 self.assertEqual(len(result.errors), 1)
+
+    def test_symlink_external_temp_directories_are_cleaned_up(self):
+        names = ("test_extension_inventory_symlink_escape_refused",
+                 "test_extension_inventory_definition_link_refused",
+                 "test_extension_inventory_dangling_report_link_refused")
+
+        # Keep nested skips out of ci_suite's skip telemetry.
+        class LocalResult(unittest.TestResult):
+            def addSkip(self, test, reason):
+                self.skipped.append((test, reason))
+
+        def run_tests():
+            results = []
+            for name in names:
+                result = LocalResult()
+                RenameBindingsTests(name).run(result)
+                results.append(result)
+            return results
+
+        real_mkdtemp = tempfile.mkdtemp
+        for mode in ("normal", "forced-denied", "forced-error"):
+            with self.subTest(mode=mode):
+                recorded = []
+
+                def recording_mkdtemp(*args, **kwargs):
+                    path = real_mkdtemp(*args, **kwargs)
+                    recorded.append(path)
+                    return path
+
+                try:
+                    with patch.object(tempfile, "mkdtemp", recording_mkdtemp):
+                        if mode == "normal":
+                            results = run_tests()
+                        elif mode == "forced-denied":
+                            denied = OSError(errno.EPERM, "privilege not held")
+                            denied.winerror = 1314
+                            with patch.object(Path, "symlink_to", side_effect=denied):
+                                results = run_tests()
+                        else:
+                            with patch.object(Path, "symlink_to",
+                                              side_effect=OSError(errno.ENOSPC, "no space left on device")):
+                                results = run_tests()
+
+                    self.assertGreaterEqual(len(recorded), 3)
+                    for result in results:
+                        if mode == "forced-error":
+                            self.assertEqual(len(result.errors), 1)
+                            self.assertEqual(result.skipped, [])
+                        else:
+                            self.assertEqual(result.failures, [])
+                            self.assertEqual(result.errors, [])
+                            if mode == "forced-denied" or result.skipped:
+                                self.assertEqual(len(result.skipped), 1)
+                                self.assertEqual(result.skipped[0][1], "symlink creation is unavailable")
+
+                    leaked = [p for p in recorded if os.path.exists(p)]
+                    self.assertEqual(leaked, [], f"leaked temp directories in {mode} mode: {leaked}")
+                finally:
+                    for p in recorded:
+                        shutil.rmtree(p, ignore_errors=True)
 
     def test_extension_inventory_report_dir_file_refused(self):
         import shutil
