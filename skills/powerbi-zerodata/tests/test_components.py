@@ -233,24 +233,24 @@ def main() -> int:
                 names += [x["name"] for x in (load(os.path.join(root_, f)).get("filterConfig") or {}).get("filters", [])]
     check(len(names) == len(set(names)), f"filter names not unique across the report: {names}")
     copy_load_start = _load_count
-    copies = {load(os.path.join(pdir, new, "visuals", v, "visual.json")).get("visual", {}).get("visualType", "group"): v
-              for v in dst_v}
-    gid = next(v for v in dst_v if "visualGroup" in load(os.path.join(pdir, new, "visuals", v, "visual.json")))
-    kids = [v for v in dst_v if load(os.path.join(pdir, new, "visuals", v, "visual.json")).get("parentGroupName") == gid]
+    docs = {v: load(vpath(new, v)) for v in dst_v}
+    copies = {doc.get("visual", {}).get("visualType", "group"): v for v, doc in docs.items()}
+    gid = next(v for v, doc in docs.items() if "visualGroup" in doc)
+    kids = [v for v, doc in docs.items() if doc.get("parentGroupName") == gid]
     check(len(kids) == 2, f"group children not re-parented: {kids}")
     inter = cp.get("visualInteractions") or []
     check(len(inter) == 1 and inter[0]["source"] in dst_v and inter[0]["target"] in dst_v
           and inter[0]["type"] == "HighlightFilter", f"interactions: {inter}")
-    btn = load(os.path.join(pdir, new, "visuals", copies["actionButton"], "visual.json"))
+    btn = docs[copies["actionButton"]]
     nav = btn["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["navigationSection"]["expr"]["Literal"]["Value"]
     check(nav == f"'{new}'" and r.get("links_to_copy") == 1, f"self link not retargeted: {nav} {r}")
     copy_loads_before_source = _load_count - copy_load_start
     orig = load(vpath("p1", "v_btn"))["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["navigationSection"]
     check(orig["expr"]["Literal"]["Value"] == "'p1'", "the original's link changed")
     copy_load_resume = _load_count
-    sl = load(os.path.join(pdir, new, "visuals", copies["slicer"], "visual.json"))
+    sl = docs[copies["slicer"]]
     check(sl["visual"]["syncGroup"]["groupName"] == "period" and "kept" in r.get("sync_groups", ""), f"sync group kept: {r}")
-    tb = load(os.path.join(pdir, new, "visuals", copies["tableEx"], "visual.json"))
+    tb = docs[copies["tableEx"]]
     check(tb["filterConfig"]["filters"][0]["name"] not in before_names, "visual filter kept its name")
     copy_loads = copy_loads_before_source + _load_count - copy_load_resume
     check(copy_loads == len(dst_v),
@@ -259,8 +259,13 @@ def main() -> int:
     r2 = components.copy_page(ws, project, "Overview", "Overview Solo", independent_slicers=True, after="Detail")
     solo_order = os.listdir(os.path.join(pdir, r2["id"], "visuals"))
     solo_load_start = _load_count
-    sl2 = next(load(os.path.join(pdir, r2["id"], "visuals", v, "visual.json")) for v in solo_order
-               if load(os.path.join(pdir, r2["id"], "visuals", v, "visual.json")).get("visual", {}).get("visualType") == "slicer")
+    for v in solo_order:
+        candidate = load(vpath(r2["id"], v))
+        if candidate.get("visual", {}).get("visualType") == "slicer":
+            sl2 = candidate
+            break
+    else:
+        raise StopIteration
     solo_loads = _load_count - solo_load_start
     solo_expected = solo_order.index(sl2["name"]) + 1
     check(solo_loads == solo_expected, f"T40-8 slicer loads: {solo_loads} (want {solo_expected})")
@@ -291,8 +296,11 @@ def main() -> int:
     gdoc = load(os.path.join(gdir, g["id"], "visual.json"))
     group_entries = os.listdir(gdir)
     group_load_start = _load_count
-    ch = [load(os.path.join(gdir, x, "visual.json")) for x in group_entries
-          if load(os.path.join(gdir, x, "visual.json")).get("parentGroupName") == g["id"]]
+    ch = []
+    for x in group_entries:
+        candidate = load(os.path.join(gdir, x, "visual.json"))
+        if candidate.get("parentGroupName") == g["id"]:
+            ch.append(candidate)
     group_loads = _load_count - group_load_start
     group_expected = len(group_entries)
     check(group_loads == group_expected, f"T40-8 group loads: {group_loads} (want {group_expected})")
