@@ -530,7 +530,10 @@ class SpecInputGateTests(unittest.TestCase):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=60,
             ).strip()
+        except subprocess.TimeoutExpired:
+            self.fail("PowerShell short-path probe timed out after 60 seconds")
         except (OSError, subprocess.CalledProcessError):
             self.skipTest("Windows short paths are unavailable")
         if not short or "~" not in short:
@@ -1495,6 +1498,23 @@ class SpecInputGateTests(unittest.TestCase):
             with self.assertRaises(LookupError):
                 native(base2_ref, "r", encoding="no-such-codec")
             self.assertEqual(base2_ref.calls, baseline)
+
+
+class T310T3711WitnessTests(unittest.TestCase):
+    def test_short_path_probe_has_timeout(self):
+        import ast
+        import inspect
+        from textwrap import dedent
+
+        target = SpecInputGateTests.test_short_path_alias_under_semantic_model_is_refused
+        tree = ast.parse(dedent(inspect.getsource(target)))
+        probes = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "subprocess.check_output"
+        ]
+        self.assertTrue(probes, "Expected a subprocess.check_output call")
+        for call in probes:
+            self.assertIn("timeout", {keyword.arg for keyword in call.keywords})
 
 
 if __name__ == "__main__":

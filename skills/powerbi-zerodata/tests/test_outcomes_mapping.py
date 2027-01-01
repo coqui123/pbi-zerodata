@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -148,6 +149,18 @@ def recover_problems(out, env, rc):
 
 
 class OutcomeMappingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="pbz-parity-template-")
+        cls.addClassCleanup(tmp.cleanup)
+        cls._template = os.path.join(tmp.name, "ws")
+        test_parity.build(cls._template)
+        private = os.path.join(tmp.name, "private")
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
+            ws = common.Workspace(cls._template)
+            cls._template_private = ws.private
+            mirror.pull(ws, ws.project())
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -156,12 +169,11 @@ class OutcomeMappingTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         root = os.path.join(self.tmp.name, "ws")
-        test_parity.build(root)
+        shutil.copytree(self._template, root)
         self.ws = common.Workspace(root)
         self.assertEqual(self.ws.private, os.path.join(private, self.ws.id))
-        os.makedirs(self.ws.private, exist_ok=True)
         self.project = self.ws.project()
-        mirror.pull(self.ws, self.project)
+        shutil.copytree(self._template_private, self.ws.private)
 
     def _cli(self, argv):
         buf = io.StringIO()
@@ -415,6 +427,18 @@ class McpLauncherProbeTests(unittest.TestCase):
         fake_bounded = _mcp()
         with self.assertRaises(AssertionError):
             fake_bounded(["wrong-python", "-I", "wrong-cli.py", "--help"])
+
+
+class T310T4312WitnessTests(unittest.TestCase):
+    def test_class_setup_builds_template(self):
+        import ast
+        import inspect
+
+        source = inspect.getsource(OutcomeMappingTests)
+        test_class = ast.parse(source).body[0]
+        methods = {node.name for node in test_class.body if isinstance(node, ast.FunctionDef)}
+        self.assertIn("setUpClass", methods)
+        self.assertIn("_template", source)
 
 
 if __name__ == "__main__":

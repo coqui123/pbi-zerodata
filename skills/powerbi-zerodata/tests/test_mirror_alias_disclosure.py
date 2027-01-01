@@ -61,10 +61,10 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
             os.link(self.real, self.mirror_file)
         except OSError:
             self.skipTest("hardlink is unavailable")
-        digest = hashlib.sha256(open(self.real, "rb").read()).hexdigest()
+        digest = hashlib.sha256(Path(self.real).read_bytes()).hexdigest()
         self._manifest("0" * 64)
-        before = open(self.real, "rb").read()
-        man_before = open(mirror.manifest_path(self.ws, self.project), "rb").read()
+        before = Path(self.real).read_bytes()
+        man_before = Path(mirror.manifest_path(self.ws, self.project)).read_bytes()
         with self.assertRaises(PbzError) as caught:
             mirror.diff(self.ws, self.project, patch=True)
         self.assertEqual(caught.exception.code, "REFUSED")
@@ -74,8 +74,8 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
             mirror.push(self.ws, self.project)
         self.assertEqual(pushed.exception.code, "REFUSED")
         self.assertNotIn(CANARY, str(pushed.exception))
-        self.assertEqual(open(self.real, "rb").read(), before)
-        self.assertEqual(open(mirror.manifest_path(self.ws, self.project), "rb").read(), man_before)
+        self.assertEqual(Path(self.real).read_bytes(), before)
+        self.assertEqual(Path(mirror.manifest_path(self.ws, self.project)).read_bytes(), man_before)
         self.assertEqual(list(__import__("pathlib").Path(self.ws.root).rglob("*.pbz-tmp")), [])
         self.assertNotEqual(digest, "")
 
@@ -118,32 +118,32 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         with open(secret, "wb") as handle:
             handle.write(CANARY.encode())
         reads = {"n": 0}
-        before = open(self.real, "rb").read()
-        man_before = open(mirror.manifest_path(self.ws, self.project), "rb").read()
+        before = Path(self.real).read_bytes()
+        man_before = Path(mirror.manifest_path(self.ws, self.project)).read_bytes()
         with patch("builtins.open", self._swap_open(self.mirror_file, secret, reads)):
             with self.assertRaises(PbzError) as caught:
                 mirror.diff(self.ws, self.project, patch=True)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertNotIn(CANARY, str(caught.exception))
         self.assertEqual(reads["n"], 0)
-        self.assertEqual(open(self.real, "rb").read(), before)
-        self.assertEqual(open(mirror.manifest_path(self.ws, self.project), "rb").read(), man_before)
-        self.assertEqual(open(secret, "rb").read(), CANARY.encode())
+        self.assertEqual(Path(self.real).read_bytes(), before)
+        self.assertEqual(Path(mirror.manifest_path(self.ws, self.project)).read_bytes(), man_before)
+        self.assertEqual(Path(secret).read_bytes(), CANARY.encode())
 
     def test_substituted_handle_during_push_post_hash_refuses(self):
         text = "table T\n"
         with open(self.mirror_file, "w", encoding="utf-8") as handle:
             handle.write(text)
         digest = hashlib.sha256(text.encode()).hexdigest()
-        real_digest = hashlib.sha256(open(self.real, "rb").read()).hexdigest()
+        real_digest = hashlib.sha256(Path(self.real).read_bytes()).hexdigest()
         mirror.save_manifest(self.ws, self.project, {"version": 1, "project": "X", "files": {
             self.rel: {"real": real_digest, "mirror": "0" * 64}}})
         secret = os.path.join(self.tmp.name, "swap-model.tmdl")
         with open(secret, "wb") as handle:
             handle.write(CANARY.encode())
         reads = {"n": 0}
-        before = open(self.real, "rb").read()
-        man_before = open(mirror.manifest_path(self.ws, self.project), "rb").read()
+        before = Path(self.real).read_bytes()
+        man_before = Path(mirror.manifest_path(self.ws, self.project)).read_bytes()
         swap = self._swap_open(self.mirror_file, secret, reads)
         real_open = open
         state = {"phase": "pre"}
@@ -168,8 +168,8 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertNotIn(CANARY, str(caught.exception))
         self.assertEqual(reads["n"], 0)
-        self.assertEqual(open(self.real, "rb").read(), before)
-        self.assertEqual(open(mirror.manifest_path(self.ws, self.project), "rb").read(), man_before)
+        self.assertEqual(Path(self.real).read_bytes(), before)
+        self.assertEqual(Path(mirror.manifest_path(self.ws, self.project)).read_bytes(), man_before)
         self.assertEqual(list(__import__("pathlib").Path(self.ws.root).rglob("*.pbz-tmp")), [])
         stage = os.path.join(self.ws.private, "stage")
         if os.path.isdir(stage):
@@ -179,7 +179,7 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         self.assertNotEqual(digest, None)
 
     def test_deleted_and_added_are_not_refused(self):
-        real_digest = hashlib.sha256(open(self.real, "rb").read()).hexdigest()
+        real_digest = hashlib.sha256(Path(self.real).read_bytes()).hexdigest()
         with open(self.mirror_file, "w", encoding="utf-8") as handle:
             handle.write("table T\n")
         mirror.save_manifest(self.ws, self.project, {"version": 1, "project": "X", "files": {
@@ -374,11 +374,11 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         with open(self.mirror_file, "w", encoding="utf-8") as handle:
             handle.write(text)
         digest = hashlib.sha256(text.encode()).hexdigest()
-        real_digest = hashlib.sha256(open(self.real, "rb").read()).hexdigest()
+        real_digest = hashlib.sha256(Path(self.real).read_bytes()).hexdigest()
         mirror.save_manifest(self.ws, self.project, {"version": 1, "project": "X", "files": {
             self.rel: {"real": real_digest, "mirror": "0" * 64}}})
-        before = open(self.real, "rb").read()
-        man_before = open(mirror.manifest_path(self.ws, self.project), "rb").read()
+        before = Path(self.real).read_bytes()
+        man_before = Path(mirror.manifest_path(self.ws, self.project)).read_bytes()
         ran = {"n": 0}
 
         def drop(*args, **kwargs):
@@ -398,8 +398,8 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         self.assertEqual(ran["n"], 1)
         self.assertFalse(os.path.lexists(self.mirror_file))
         self.assertEqual(result.get("result"), "CONFLICT")
-        self.assertEqual(open(self.real, "rb").read(), before)
-        self.assertEqual(open(mirror.manifest_path(self.ws, self.project), "rb").read(), man_before)
+        self.assertEqual(Path(self.real).read_bytes(), before)
+        self.assertEqual(Path(mirror.manifest_path(self.ws, self.project)).read_bytes(), man_before)
         stage = os.path.join(self.ws.private, "stage")
         if os.path.isdir(stage):
             self.assertEqual(list(__import__("pathlib").Path(stage).iterdir()), [])
@@ -470,7 +470,7 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         text = "table T\n"
         with open(self.mirror_file, "w", encoding="utf-8") as handle:
             handle.write(text)
-        real_digest = hashlib.sha256(open(self.real, "rb").read()).hexdigest()
+        real_digest = hashlib.sha256(Path(self.real).read_bytes()).hexdigest()
         mirror.save_manifest(self.ws, self.project, {"version": 1, "project": "X", "files": {
             self.rel: {"real": real_digest, "mirror": hashlib.sha256(text.encode()).hexdigest()}}})
         os.remove(self.mirror_file)
@@ -509,7 +509,7 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         self.assertEqual(result.get("result"), "CONFLICT")
         self.assertEqual(reads["n"], 0)
         self.assertNotIn(CANARY, json.dumps(result))
-        self.assertEqual(open(secret, "rb").read(), CANARY.encode())
+        self.assertEqual(Path(secret).read_bytes(), CANARY.encode())
 
     def test_guard_denies_mirror_root_junction_and_page_leaf(self):
         from _junction import make_junction

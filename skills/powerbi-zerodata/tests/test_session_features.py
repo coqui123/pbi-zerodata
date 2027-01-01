@@ -21,9 +21,10 @@ class Fixture(unittest.TestCase):
         self.root=Path(self.tmp.name);self.ws=common.Workspace(str(self.root))
         self.ws.private=str(self.root/'private');self.project=common.Project(self.ws,'Fixture')
         (self.root/'Fixture.pbip').write_text('{}')
-        self.pages=Path(self.project.mirror_report)/'definition/pages'
-        self.pages.mkdir(parents=True)
         Path(self.project.mirror_model,'definition').mkdir(parents=True)
+
+    def _report_fixture(self):
+        self.pages=Path(self.project.mirror_report)/'definition/pages'
         self.put('A','page.json',{'name':'A','displayName':'Synthetic source','width':1280,'height':720})
         self.put('B','page.json',{'name':'B','displayName':'Synthetic target','pageBinding':{
             'type':'Drillthrough','acceptsFilterContext':'Default','parameters':[{'fieldExpr':self.field('Project','Key')}]}})
@@ -43,6 +44,7 @@ class Fixture(unittest.TestCase):
         p=Path(path);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data)
 
     def test_native_actions_fail_closed(self):
+        self._report_fixture()
         spec={'cases':[{'id':'drill','action':'drillthrough','page':'A','visual':'D','target':'B'}]}
         native=interactiontest.run(self.ws,self.project,spec,'native')
         self.assertEqual(native['status'],'UNSUPPORTED');self.assertFalse(native['executed'])
@@ -51,20 +53,24 @@ class Fixture(unittest.TestCase):
         self.assertEqual(static.get('stage'),'STATIC_CONTRACT')
 
     def test_drillthrough_field_mismatch(self):
+        self._report_fixture()
         spec={'cases':[{'id':'drill','action':'drillthrough','page':'A','visual':'S','target':'B'}]}
         self.assertEqual(interactiontest.run(self.ws,self.project,spec)['results'][0]['status'],'MISMATCH')
 
     def test_context_loss_rejected(self):
+        self._report_fixture()
         p=self.pages/'B/page.json';d=json.loads(p.read_text());d['pageBinding']['acceptsFilterContext']='None';p.write_text(json.dumps(d))
         spec={'cases':[{'id':'drill','action':'drillthrough','page':'A','visual':'D','target':'B'}]}
         self.assertEqual(interactiontest.run(self.ws,self.project,spec)['results'][0]['status'],'MISMATCH')
 
     def test_sync_group_field_contract(self):
+        self._report_fixture()
         self.put('B','visuals/S2/visual.json',{'visual':{'visualType':'slicer','syncGroup':{'groupName':'G'},'query':{'field':self.field('Calendar','Month')}}})
         spec={'cases':[{'id':'sync','action':'slicer','page':'A','visual':'S'}]}
         self.assertEqual(interactiontest.run(self.ws,self.project,spec)['results'][0]['reason'],'MISMATCH')
 
     def test_back_contract(self):
+        self._report_fixture()
         spec={'cases':[{'id':'back','action':'back','page':'B','visual':'Back'}]}
         self.assertEqual(interactiontest.run(self.ws,self.project,spec)['results'][0]['status'],'MATCH')
 
@@ -73,6 +79,8 @@ class Fixture(unittest.TestCase):
             interactiontest.run(self.ws,self.project,{'cases':[{'id':'bad','action':'hover','page':'../A','visual':'D'}]})
 
     def test_output_directory_escape_rejected(self):
+        report_files = [path for path in Path(self.project.mirror_report).rglob('*.json') if path.is_file()]
+        self.assertEqual(len(report_files), 0)
         with self.assertRaises(common.PbzError):
             control.output_path(self.ws, '../outside', 'tasks.json')
 
@@ -136,6 +144,7 @@ class Fixture(unittest.TestCase):
             self.assertEqual(error.exception.code,'HUMAN_ONLY')
 
     def test_human_acceptance_stales_on_layout_change(self):
+        self._report_fixture()
         spec={'tasks':[{'id':'R1','source':{'file':'Tasks.xlsx','sheet':'Tasks','cells':['AB5']}}]}
         store = {}
 
@@ -200,6 +209,30 @@ class OutcomesAndFreshness(unittest.TestCase):
                      'requirements_import','requirements_verify','consent_request','consent_status','consent_read']:
             self.assertIn(name,mcp.BY_NAME)
         self.assertNotIn('consent_approve',mcp.BY_NAME);self.assertNotIn('requirements_accept',mcp.BY_NAME)
+
+
+class T310T3012WitnessTests(unittest.TestCase):
+    def test_report_puts_live_in_explicit_fixture(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(Fixture))
+        methods = {
+            node.name: node for node in tree.body[0].body
+            if isinstance(node, ast.FunctionDef)
+        }
+        for method_name, expected in (("setUp", set()), ("_report_fixture", {"page.json", "visuals/S"})):
+            self.assertIn(method_name, methods)
+            report_paths = {
+                prefix
+                for node in ast.walk(methods[method_name])
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.put"
+                for arg in node.args
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                for prefix in ("page.json", "visuals/S")
+                if arg.value.startswith(prefix)
+            }
+            self.assertEqual(report_paths, expected, method_name)
 
 
 if __name__=='__main__':unittest.main()

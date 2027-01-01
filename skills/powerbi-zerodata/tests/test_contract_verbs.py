@@ -641,6 +641,11 @@ def _contract_problems(program, schema, contract):
 
 
 class ContractVerbTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as handle:
+            cls._schema = json.load(handle)
+
     def test_probe_flags_flow_and_bad_siblings_are_rejected(self):
         req = {"table": "Sales", "columns": ["Amount", "Date"], "disclosure": "shape"}
         valid = {"column": "Amount", "type": "double", "has_blanks": False, "has_negatives": True,
@@ -690,8 +695,7 @@ class ContractVerbTests(unittest.TestCase):
             return {"ok": True, "verb": "check", "checks": [
                 {"id": "fixture", "status": "FAIL", "groups": [{"Column": key}]}]}
 
-        with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as handle:
-            defs = json.load(handle)["$defs"]
+        defs = self._schema["$defs"]
         for key in ({"reveal": "label"}, {"hmac": "a" * 64}, {"blank": True}):
             with self.subTest(key=key):
                 self.assertEqual(engine._closed(key, {"$ref": "#/$defs/groupKey"}, defs), key)
@@ -705,8 +709,7 @@ class ContractVerbTests(unittest.TestCase):
     def test_every_dispatch_verb_is_in_the_schema_and_the_contract(self):
         with open(os.path.join(ENGINE, "Program.cs"), encoding="utf-8") as handle:
             program = handle.read()
-        with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as handle:
-            schema = json.load(handle)
+        schema = self._schema
         with open(os.path.join(ENGINE, "CONTRACT.md"), encoding="utf-8") as handle:
             contract = handle.read()
         self.assertEqual(_contract_problems(program, schema, contract), [])
@@ -1647,6 +1650,18 @@ class OracleDecoyProbeTests(unittest.TestCase):
                               "foo\ufffdbar": {"properties": {"verb": {"const": "check"}}}},
                     "oneOf": [{"$ref": "#/$defs/foo%FFbar"}]}
         self.assertEqual(schema_verbs(bad_utf8), ({"check"}, set()))
+
+
+class T310T3916WitnessTests(unittest.TestCase):
+    def test_contract_schema_load_is_in_class_setup(self):
+        import ast
+        import inspect
+
+        contract_class = ast.parse(inspect.getsource(ContractVerbTests)).body[0]
+        methods = {node.name: ast.unparse(node) for node in contract_class.body if isinstance(node, ast.FunctionDef)}
+        self.assertIn("contract.schema.json", methods.get("setUpClass", ""))
+        self.assertNotIn("contract.schema.json", methods["test_group_key_single_shapes_and_mixed_union"])
+        self.assertNotIn("contract.schema.json", methods["test_every_dispatch_verb_is_in_the_schema_and_the_contract"])
 
 
 if __name__ == "__main__":
