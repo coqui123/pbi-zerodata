@@ -1030,7 +1030,14 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
             rc, stdout, stderr = ps(list_processes, timeout=remaining)
             if rc != 0 or stderr.strip():
                 break
-            records = json.loads(stdout or "[]")
+            def no_duplicates(pairs):
+                record = {}
+                for key, value in pairs:
+                    if key in record:
+                        raise ValueError("duplicate key in process listing")
+                    record[key] = value
+                return record
+            records = json.loads(stdout or "[]", object_pairs_hook=no_duplicates)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             break
         if isinstance(records, dict):
