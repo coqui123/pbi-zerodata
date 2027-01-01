@@ -36,6 +36,15 @@ def _checks_then_statuses(checks_stdout: str, statuses_stdout: str = "[]"):
 
 
 class DoctorCiTests(unittest.TestCase):
+    _repo_seed: dict[tuple[str, bytes], Path] = {}
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls._repo_seed_root = Path(tmp.name)
+        cls._repo_seed = {}
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -2448,15 +2457,20 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         )
 
     def _repo_with_file(self, name: str, filename: str, text: bytes) -> Path:
-        repo = self.test_root / name
-        repo.mkdir()
-        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
-        for key, value in (("user.email", "t@example.com"), ("user.name", "t")):
-            subprocess.run(["git", "-C", str(repo), "config", key, value], check=True, capture_output=True)
-        (repo / filename).write_bytes(text)
-        subprocess.run(["git", "-C", str(repo), "add", "--", filename], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
-        return repo
+        key = (filename, text)
+        if key not in self._repo_seed:
+            repo = self._repo_seed_root / str(len(self._repo_seed))
+            repo.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            for config_key, value in (("user.email", "t@example.com"), ("user.name", "t")):
+                subprocess.run(["git", "-C", str(repo), "config", config_key, value], check=True, capture_output=True)
+            (repo / filename).write_bytes(text)
+            subprocess.run(["git", "-C", str(repo), "add", "--", filename], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            self._repo_seed[key] = repo
+        dest = self.test_root / name
+        shutil.copytree(self._repo_seed[key], dest)
+        return dest
 
     def test_assume_unchanged_edit_is_dirty(self):
         """An assume-unchanged edit is dirty and the index bytes stay put."""
@@ -4158,16 +4172,22 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         self.assertEqual(posix_sk["reason"], "LANE_MISMATCH")
 
     def _public_repo(self) -> tuple[Path, str]:
-        repo = self.test_root / "public-repo"
-        repo.mkdir()
-        self._git(repo, "init", "-b", "main")
-        self._git(repo, "config", "user.email", "t@example.com")
-        self._git(repo, "config", "user.name", "t")
-        (repo / "README.md").write_text("fixture\n", encoding="utf-8")
-        self._git(repo, "add", "README.md")
-        self._git(repo, "commit", "-m", "A")
-        sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-        return repo, sha
+        key = ("README.md", b"fixture\n")
+        if key not in self._repo_seed:
+            repo = self._repo_seed_root / str(len(self._repo_seed))
+            repo.mkdir()
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.email", "t@example.com")
+            self._git(repo, "config", "user.name", "t")
+            (repo / key[0]).write_bytes(key[1])
+            self._git(repo, "add", "README.md")
+            self._git(repo, "commit", "-m", "A")
+            sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            self._repo_seed[key] = repo
+            type(self)._public_repo_sha = sha
+        dest = self.test_root / "public-repo"
+        shutil.copytree(self._repo_seed[key], dest)
+        return dest, self._public_repo_sha
 
     def _windows_serial_body(self, sha: str, skip_map: dict) -> dict:
         suites = json.loads((SKILL / "tests" / "offline_suites.json").read_text(encoding="utf-8"))
