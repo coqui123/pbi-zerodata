@@ -392,9 +392,84 @@ def scenario_tighten_save_failure(root: str, private: str) -> None:
     case.assertEqual(policy.load(ws)["sensitive_hosts"], ["retry.example.com"])
 
 
+def scenario_policy_replacement_reader(root: str, private: str) -> None:
+    ws = Workspace(root)
+    ws.private = private
+    path = Path(ws.policy_path)
+    documents = [dict(policy.DEFAULT, sensitive_hosts=[host])
+                 for host in ("a.example.com", "b.example.com")]
+    for document in documents:
+        policy.save(ws, document)
+    expected = {path.read_bytes()}
+    policy.save(ws, documents[0])
+    expected.add(path.read_bytes())
+    case = unittest.TestCase()
+    case.assertEqual(len(expected), 2)
+
+    ready = threading.Event()
+    stop = threading.Event()
+    windows = [(threading.Event(), threading.Event(), threading.Event(), threading.Event())
+               for _ in range(12)]
+    reader_errors = []
+    observed = 0
+    real_replace = os.replace
+
+    def check_read():
+        case.assertIn(path.read_bytes(), expected, "reader observed an incomplete policy")
+
+    def reader():
+        nonlocal observed
+        try:
+            check_read()
+            ready.set()
+            for staged, read_before, published, read_after in windows:
+                case.assertTrue(staged.wait(2), "writer did not stage a policy")
+                if stop.is_set():
+                    return
+                check_read()
+                read_before.set()
+                case.assertTrue(published.wait(2), "writer did not publish a policy")
+                if stop.is_set():
+                    return
+                check_read()
+                observed += 1
+                read_after.set()
+        except Exception as exc:
+            reader_errors.append(exc)
+            ready.set()
+
+    def replace(source, destination):
+        if Path(destination) != path:
+            return real_replace(source, destination)
+        staged, read_before, published, read_after = windows[index]
+        staged.set()
+        # Close the raw reader handle before replacement so Windows permits the rename.
+        case.assertTrue(read_before.wait(2), f"no read of staged policy: {reader_errors}")
+        real_replace(source, destination)
+        published.set()
+        case.assertTrue(read_after.wait(2), f"no read of published policy: {reader_errors}")
+
+    worker = threading.Thread(target=reader, name="PolicyReader")
+    worker.start()
+    try:
+        case.assertTrue(ready.wait(2), "reader did not complete startup")
+        case.assertEqual(reader_errors, [])
+        with patch("os.replace", replace):
+            for index in range(len(windows)):
+                policy.save(ws, documents[(index + 1) % 2])
+    finally:
+        stop.set()
+        for staged, _, published, _ in windows:
+            staged.set()
+            published.set()
+        _join_workers([worker], reader_errors, timeout=2)
+    case.assertEqual(reader_errors, [])
+    case.assertEqual(observed, len(windows))
+
 
 SCENARIOS = {
     "scenario_tighten_save_failure": scenario_tighten_save_failure,
+    "scenario_policy_replacement_reader": scenario_policy_replacement_reader,
     "scenario_tighten_race_unlocked": scenario_tighten_race_unlocked,
     "scenario_tighten_concurrent_load_save_serialized": scenario_tighten_concurrent_load_save_serialized,
     "scenario_cmd_init_concurrent_tighten": scenario_cmd_init_concurrent_tighten,
@@ -468,6 +543,8 @@ class PolicyAtomicTests(unittest.TestCase):
         policy.save(self.ws, dict(policy.DEFAULT))
         self._run_supervised_scenario("scenario_tighten_save_failure", self.ws.root, self.ws.private)
 
+    def test_policy_replacement_reader_sees_complete_documents(self):
+        self._run_supervised_scenario("scenario_policy_replacement_reader", self.ws.root, self.ws.private)
 
     def test_failed_replace_keeps_old_policy_bytes(self):
         policy.save(self.ws, {"version": 1, "disclosure": "shape"})
