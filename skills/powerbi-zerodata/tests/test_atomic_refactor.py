@@ -749,5 +749,41 @@ class MoveBindingT317WitnessTests(unittest.TestCase):
 
 
 
+# PKG-T4-01 RED WITNESS T17-5
+class T175WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        scenarios = (
+            ("test_atomic_refactor.py", "test_table_rename_mid_commit_restores_original_path",
+             ('rename.rename(', 'assertRaises(', 'exists(', 'assertFalse(')),
+            ("test_atomic_refactor.py", "test_move_late_failure_restores_culture_and_perspective",
+             ('move.move_measure(', 'assertRaises(', 'culture', 'perspective')),
+            ("test_writers_atomic.py", "test_format_apply_replace_failure_rolls_back",
+             ('daxfmt.run(', 'os.replace', 'assertRaises(')),
+            ("test_writers_atomic.py", "test_refresh_policy_replace_failure_rolls_back",
+             ('refreshpolicy.set_policy(', 'os.replace', 'assertRaises(')),
+            ("test_writers_atomic.py", "test_refresh_policy_rollback_removes_new_expressions",
+             ('refreshpolicy.set_policy(', 'assertRaises(', 'expressions', 'assertFalse(')),
+            ("test_scaffold_atomic.py", "test_scaffold_replace_failure_rolls_back",
+             ('scaffold.date_table(', 'os.replace', 'assertRaises(')),
+            ("test_scaffold_atomic.py", "test_scaffold_late_failure_preserves_existing_relationships",
+             ('scaffold.date_table(', 'assertRaises(', 'relationships.tmdl', 'assertEqual(')),
+        )
+        missing = []
+        for filename, method, markers in scenarios:
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+        self.assertFalse(missing, "\n".join(missing))
+
+
 if __name__ == "__main__":
     unittest.main()
