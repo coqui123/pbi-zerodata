@@ -1349,8 +1349,13 @@ class RegionBenchmarkProbeTests(__import__("unittest").TestCase):
     def test_benchmark_mode_wiring(self):
         with open(os.path.abspath(__file__), encoding="utf-8") as handle:
             src = handle.read()
+        # Exclude this probe class so its own literals cannot satisfy the checks.
+        start = src.index("class RegionBenchmarkProbeTests")
+        end = src.index("class MonolithHygieneProbeTests")
+        src = src[:start] + src[end:]
         self.assertIn("--regions-benchmark", src)
         self.assertIn("ratio < 2.5", src)
+        self.assertIn("benchmark=benchmark", src)
         workflow = os.path.join(os.path.dirname(os.path.dirname(SKILL)),
                                 ".github", "workflows", "tests.yml")
         with open(workflow, encoding="utf-8") as handle:

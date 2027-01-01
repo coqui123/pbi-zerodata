@@ -536,7 +536,7 @@ class TabOrderAuditReuseProbeTests(unittest.TestCase):
                                  and isinstance(n.func, ast.Attribute)
                                  and n.func.attr == "codes"]
                         self.assertEqual(len(calls), 1)
-                        self.assertIn("A11Y_TAB_ORDER", segment)
+                        self.assertIn("'A11Y_TAB_ORDER'", segment)
                         return
         self.fail("post-fix tab-order absence assertion not found")
 
