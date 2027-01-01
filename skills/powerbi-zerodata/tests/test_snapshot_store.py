@@ -6160,5 +6160,33 @@ class T310T0311WitnessTests(unittest.TestCase):
         self.assertEqual(survivors - methods, set())
 
 
+
+class T0313WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_snapshot_store.py": {
+                "test_different_name_completes_during_held_dispatch": (
+                    'self._start_public_child',
+                    'hold-at-engine',
+                    'other',
+                    'communicate',
+                    'read_bytes',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
+
 if __name__ == "__main__":
     unittest.main()
