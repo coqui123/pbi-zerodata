@@ -259,6 +259,42 @@ class BookmarkAtomicTests(unittest.TestCase):
         self.assertEqual(len(set(files)), len(files))
         self.assertEqual(set(files), changed)
 
+    def test_bookmark_add_and_remove_commit_once(self):
+        ws, project = self._project()
+        sibling = bookmarks.add(ws, project, "Sibling", "Page")
+        before = _bytes(ws.mirror)
+        directory = Path(project.mirror_report, "definition", "bookmarks")
+        meta = directory / "bookmarks.json"
+
+        with patch.object(bookmarks, "commit_bytes", wraps=common.commit_bytes) as commit:
+            added = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
+        commit.assert_called_once()
+        path = directory / (added["name"] + ".bookmark.json")
+        doc = json.loads(path.read_bytes())
+        self.assertEqual((doc["displayName"], doc["name"]), ("Shown", added["name"]))
+        state = doc["explorationState"]
+        container = state["sections"][state["activeSection"]]["visualContainers"]["v1"]
+        self.assertEqual(container["singleVisual"]["display"]["mode"], "hidden")
+        self.assertEqual([item["name"] for item in json.loads(meta.read_bytes())["items"]],
+                         [sibling["name"], doc["name"]])
+        after_add = _bytes(ws.mirror)
+        expected = {os.path.relpath(file, ws.mirror) for file in (meta, path)}
+        changed = {rel for rel in before.keys() | after_add.keys() if before.get(rel) != after_add.get(rel)}
+        self.assertEqual(changed, expected)
+        self.assertEqual({os.path.normpath(rel) for rel in added["files"]}, expected)
+
+        with patch.object(bookmarks, "commit_bytes", wraps=common.commit_bytes) as commit:
+            removed = bookmarks.remove(ws, project, "Shown")
+        commit.assert_called_once()
+        self.assertEqual(removed["name"], doc["name"])
+        self.assertEqual({os.path.normpath(rel) for rel in removed["files"]}, expected)
+        self.assertFalse(path.exists())
+        self.assertEqual([item["name"] for item in json.loads(meta.read_bytes())["items"]], [sibling["name"]])
+        after_remove = _bytes(ws.mirror)
+        meta_rel = os.path.relpath(meta, ws.mirror)
+        self.assertEqual({k: v for k, v in after_remove.items() if k != meta_rel},
+                         {k: v for k, v in before.items() if k != meta_rel})
+
     def test_add_suppresses_data_capture(self):
         ws, project = self._project()
         out = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])

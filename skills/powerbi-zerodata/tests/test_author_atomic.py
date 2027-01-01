@@ -227,6 +227,41 @@ class AuthorAtomicTests(unittest.TestCase):
                     with self.subTest(operation=operation, position=position, mode=mode):
                         self._assert_rollback(operation, position, prestate, mode=mode)
 
+    def test_page_and_visual_commit_once(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        pages = Path(project.mirror_report, "definition", "pages")
+        with patch.object(author, "commit_bytes", wraps=common.commit_bytes) as commit:
+            page = author.add_page(ws, project, "Later", after="Page")
+        commit.assert_called_once()
+        pid = page["id"]
+        page_path = pages / pid / "page.json"
+        metadata = pages / "pages.json"
+        doc = json.loads(page_path.read_bytes())
+        self.assertEqual((doc["name"], doc["displayName"]), (pid, "Later"))
+        self.assertEqual(json.loads(metadata.read_bytes())["pageOrder"], ["p1", pid])
+        self._assert_changed_paths(ws, before, page, page_path, metadata)
+
+        before = _bytes(ws.mirror)
+        with patch.object(author, "commit_bytes", wraps=common.commit_bytes) as commit:
+            visual = author.add_visual(ws, project, "VizAbc", "Later", ["[M]"])
+        commit.assert_called_once()
+        path = pages / pid / "visuals" / visual["id"] / "visual.json"
+        report = pages.parent / "report.json"
+        doc = json.loads(path.read_bytes())
+        self.assertEqual(doc["name"], visual["id"])
+        self.assertEqual(doc["visual"]["visualType"], "VizAbc")
+        projections = doc["visual"]["query"]["queryState"]["Values"]["projections"]
+        self.assertEqual([p["queryRef"] for p in projections], ["Sales.M"])
+        self.assertIn(doc["visual"]["visualType"], json.loads(report.read_bytes())["publicCustomVisuals"])
+        self._assert_changed_paths(ws, before, visual, path, report)
+
+    def _assert_changed_paths(self, ws, before, result, *expected):
+        after = _bytes(ws.mirror)
+        changed = {rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)}
+        self.assertEqual(changed, {os.path.relpath(path, ws.mirror) for path in expected})
+        self.assertEqual(changed, {os.path.normpath(rel) for rel in result["files"]})
+
     def test_page_fail_once_rolls_back(self):
         self._assert_rollback("add_page", 1, "page-existing", mode="fail-once")
 
