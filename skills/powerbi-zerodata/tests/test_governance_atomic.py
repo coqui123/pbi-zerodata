@@ -2710,5 +2710,35 @@ class TokenHmacReuseTests(unittest.TestCase):
                 token_map.save()
             self.assertEqual(set(json.loads(protect.call_args.args[0])), {"version", "next", "tokens", "keys"})
 
+class T310T2112WitnessTests(unittest.TestCase):
+    def test_role_state_has_two_fresh_call_sites(self):
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        role_state = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_role_state"
+        )
+        parameters = role_state.args
+        accepts_fresh = any(
+            parameter.arg == "fresh"
+            for parameter in parameters.args + parameters.kwonlyargs
+        )
+        fresh_calls = sum(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_role_state"
+            and any(
+                keyword.arg == "fresh"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is True
+                for keyword in node.keywords
+            )
+            for node in ast.walk(tree)
+        )
+        self.assertEqual(
+            (accepts_fresh, fresh_calls), (True, 2),
+            "Expected a fresh parameter and exactly two _role_state(fresh=True) calls",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4424,5 +4424,19 @@ class BoundRefreshTests(unittest.TestCase):
         self.assertEqual(entry["summary"], cases[0][1])
 
 
+class T310T3211WitnessTests(unittest.TestCase):
+    def test_write_log_has_one_json_loads_call_site(self):
+        import ast
+        import inspect
+        from textwrap import dedent
+
+        tree = ast.parse(dedent(inspect.getsource(EvidenceHonestyTests._write_log)))
+        loads_calls = sum(
+            isinstance(node, ast.Call) and ast.unparse(node.func) == "json.loads"
+            for node in ast.walk(tree)
+        )
+        self.assertEqual(loads_calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

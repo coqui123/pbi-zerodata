@@ -1282,5 +1282,37 @@ class PolicyUnsafeRefusalTests(unittest.TestCase):
                 self.assertEqual(handle.read(), ext_bytes)
 
 
+class T310T3711WitnessTests(unittest.TestCase):
+    def test_isolated_guard_process_has_timeout(self):
+        import ast
+        import inspect
+        from textwrap import dedent
+
+        target = PolicyFailClosedTests.test_isolated_guard_process_denies_without_traceback
+        tree = ast.parse(dedent(inspect.getsource(target)))
+        runs = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "subprocess.run"
+        ]
+        self.assertTrue(runs, "Expected a subprocess.run call")
+        for call in runs:
+            self.assertIn("timeout", {keyword.arg for keyword in call.keywords})
+
+
+class T310T3712WitnessTests(unittest.TestCase):
+    def test_policy_shapes_do_not_call_save(self):
+        import ast
+        import inspect
+        from textwrap import dedent
+
+        target = PolicyFailClosedTests.test_missing_defaults_and_valid_shapes_load
+        tree = ast.parse(dedent(inspect.getsource(target)))
+        calls = {
+            ast.unparse(node.func) for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+        }
+        self.assertNotIn("policy.save", calls)
+
+
 if __name__ == "__main__":
     unittest.main()

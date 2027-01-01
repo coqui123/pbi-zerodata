@@ -4467,5 +4467,26 @@ class PersistedLoaderShapeTests(unittest.TestCase):
                         self.assertEqual((caught.exception.code, caught.exception.detail), refusal)
 
 
+class T310T2512WitnessTests(unittest.TestCase):
+    def test_mirror_tests_avoid_chained_open_reads_and_writes(self):
+        import ast
+
+        paths = ("test_mirror.py", "test_mirror_alias_disclosure.py",
+                 "test_mirror_writers_root.py")
+        chained_calls = []
+        for filename in paths:
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            for node in ast.walk(ast.parse(source)):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                receiver = node.func.value
+                if (node.func.attr in {"read", "write"}
+                        and isinstance(receiver, ast.Call)
+                        and isinstance(receiver.func, ast.Name)
+                        and receiver.func.id == "open"):
+                    chained_calls.append(f"{filename}:{node.lineno}")
+        self.assertEqual(len(chained_calls), 0, ", ".join(chained_calls))
+
+
 if __name__ == "__main__":
     sys.exit(main())

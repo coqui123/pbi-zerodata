@@ -202,4 +202,28 @@ class OutcomesAndFreshness(unittest.TestCase):
         self.assertNotIn('consent_approve',mcp.BY_NAME);self.assertNotIn('requirements_accept',mcp.BY_NAME)
 
 
+class T310T3012WitnessTests(unittest.TestCase):
+    def test_report_puts_live_in_explicit_fixture(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(Fixture))
+        methods = {
+            node.name: node for node in tree.body[0].body
+            if isinstance(node, ast.FunctionDef)
+        }
+        for method_name, expected in (("setUp", set()), ("_report_fixture", {"page.json", "visuals/S"})):
+            self.assertIn(method_name, methods)
+            report_paths = {
+                prefix
+                for node in ast.walk(methods[method_name])
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.put"
+                for arg in node.args
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                for prefix in ("page.json", "visuals/S")
+                if arg.value.startswith(prefix)
+            }
+            self.assertEqual(report_paths, expected, method_name)
+
+
 if __name__=='__main__':unittest.main()
