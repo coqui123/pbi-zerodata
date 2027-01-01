@@ -266,6 +266,27 @@ class FollowupStateTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.ws.private), ["state.json"])
 
 
+    def test_save_state_replace_failure_keeps_prior_state(self):
+        checks._save_state(self.ws, {"checks": 3, "marker": "prior state"})
+        before = _bytes(self.state)
+        candidate = {"checks": 9, "marker": "replacement"}
+        staged = []
+
+        def fail_replace(source, destination):
+            self.assertEqual(os.path.abspath(destination), os.path.abspath(self.state))
+            self.assertNotEqual(os.path.abspath(source), os.path.abspath(destination))
+            self.assertEqual(json.loads(_text(source)), candidate)
+            staged.append(source)
+            raise OSError("injected state replacement failure")
+
+        with patch("pbz.checks.os.replace", fail_replace):
+            with self.assertRaisesRegex(OSError, "injected state replacement failure"):
+                checks._save_state(self.ws, candidate)
+        self.assertEqual(len(staged), 1)
+        self.assertFalse(os.path.exists(staged[0]))
+        self.assertEqual(_bytes(self.state), before)
+        self.assertEqual(os.listdir(self.ws.private), ["state.json"])
+
     def test_save_state_serialization_failure_keeps_prior_state(self):
         checks._save_state(self.ws, {"checks": 3, "marker": "NEW"})
 
