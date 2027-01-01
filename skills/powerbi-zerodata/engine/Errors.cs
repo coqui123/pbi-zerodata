@@ -1,9 +1,11 @@
+#if !BOUNDARY_TESTS
 using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.AnalysisServices.AdomdClient;
 using Microsoft.AnalysisServices.Tabular.Tmdl;
+#endif
 
 namespace PbzEngine;
 
@@ -40,6 +42,7 @@ public sealed class EngineException : Exception
     }
 }
 
+#if !BOUNDARY_TESTS
 public static class Errors
 {
     // E14-2: transport/socket match as whole words with inflections only, so
@@ -178,3 +181,4 @@ public static class EngineLog
         return null;
     }
 }
+#endif
