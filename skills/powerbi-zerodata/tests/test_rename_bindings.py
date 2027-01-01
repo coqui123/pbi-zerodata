@@ -4,6 +4,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,52 @@ class RenameBindingsTests(unittest.TestCase):
         ("column", "Sales", "Amount"): ["v2"],
         ("column", "Other", "Alternate"): ["v3"],
     }
+
+    def test_rename_splits_each_matching_document_once(self):
+        class CountingText(str):
+            splits = 0
+
+            def splitlines(self, *args, **kwargs):
+                self.splits += 1
+                return super().splitlines(*args, **kwargs)
+
+        ws, project, mdef = self._column_project()
+        relative = "roles/Reader.tmdl"
+        role = Path(mdef, relative)
+        declaration = "\t\tcolumnPermission Amount\n"
+        role_text = ("role Reader\n\ttablePermission Sales\n"
+                     + (declaration + "\t\t\tmetadataPermission: none\n") * 100
+                     + "\n" * 9798)
+        self.assertEqual(len(role_text.splitlines()), 10_000)
+        role.write_text(role_text, encoding="utf-8")
+        model = tmdl.load_model(mdef)
+        match = CountingText(model.docs[relative].text)
+        unmatched = CountingText(model.docs["tables/Other.tmdl"].text)
+        model.docs[relative].text = match
+        model.docs["tables/Other.tmdl"].text = unmatched
+        with patch.object(tmdl, "load_model", return_value=model), \
+                patch.object(rename, "_verify_plan"), patch.object(rename, "apply_edits", wraps=apply_edits) as edits:
+            rename.rename(ws, project, "column", "Amount", "Value", table="Sales")
+        actual_edits = next(call.args[1] for call in edits.call_args_list if call.args[0] is match)
+        expected = [(m.start(), m.end(), "Value") for m in re.finditer("Amount", role_text)]
+        self.assertEqual(actual_edits, expected)
+        self.assertEqual(role.read_text(encoding="utf-8"), role_text.replace("Amount", "Value"))
+        self.assertEqual((match.splits, unmatched.splits), (1, 0))
+
+    def test_inventory_reuses_m_resolver(self):
+        model = tmdl.Model()
+        model.expressions["Query"] = None
+        rel = "expressions.tmdl"
+        doc = tmdl.parse(rel, "".join(f"expression E{i} = Query\n" for i in range(50)))
+        model.docs[rel] = doc
+        with patch.object(deps, "Resolver", wraps=deps.Resolver) as resolver:
+            self.assertEqual(rename._inventory(model),
+                             {(rel, "m", i, 0): ("table", "", "Query") for i in range(50)})
+            self.assertEqual(resolver.call_count, 2)
+            doc.regions.clear()
+            resolver.reset_mock()
+            self.assertEqual(rename._inventory(model), {})
+            resolver.assert_called_once_with(model)
 
     def test_describe_usage_table(self):
         ws, project, _ = self._column_project()

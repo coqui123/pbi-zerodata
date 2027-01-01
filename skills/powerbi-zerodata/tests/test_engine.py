@@ -9481,6 +9481,48 @@ def _run_engine_phases(env: Env, tmp: Path, args, key_holder: dict) -> None:
             test_live_index_binding(env, tmp)
 
 
+class ChecksInitializationPins(unittest.TestCase):
+    @staticmethod
+    def source():
+        return (S / "engine" / "Checks.cs").read_text(encoding="utf-8")
+
+    def test_additive_transfer_parity(self):
+        # E02-7 measured-not-shipped: eight grouping columns plus one value.
+        body = self.source().split("static void Additive(", 1)[1].split("public sealed class AdditiveAggregate", 1)[0]
+        self.assertIn('new AdditiveAggregate(cols.Count)', body)
+        self.assertIn(r'"SUMMARIZECOLUMNS(" + string.Join(", ", cols.Select(c => c.Ref)) + ", \"__pbz_v\", " + expr + ")"', body)
+        self.assertNotIn("SELECTCOLUMNS", body)
+
+    def test_group_key_prescan(self):
+        source = self.source()
+        run = source.split("public static JsonObject Run(", 1)[1].split("\n    }", 1)[0]
+        order = [
+            'bool needsGroups = !ctx.Strict && NeedsGroupKeys(checks);',
+            'var allow = needsGroups ? PolicyFile.RevealColumns(ctx.RequirePrivateDir()) : new HashSet<string>();',
+            'var vault = needsGroups ? Vault.Open(ctx.RequirePrivateDir()) : null!;',
+            'string privateDir = ctx.RequirePrivateDir();', 'Conn.Open(ctx, port)',
+            'foreach (var node in checks)', 'if (node is not JsonObject chk)', 'string id = J.Id(chk);',
+            'RunOne(id, chk, conn, vault, reveal, allow, index, ctx)',
+        ]
+        for fragment in order:
+            self.assertIn(fragment, run)
+        positions = [run.index(fragment) for fragment in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(run.count("PolicyFile.RevealColumns("), 1)
+        self.assertEqual(run.count("Vault.Open("), 1)
+        prescan = source.split("static bool NeedsGroupKeys(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn('foreach (var node in checks)', prescan)
+        self.assertIn('node is JsonObject check', prescan)
+        self.assertIn('check["kind"] is JsonValue kind', prescan)
+        self.assertIn('kind.TryGetValue<string>(out var name) && name == "equal"', prescan)
+        self.assertIn('check["by"] is JsonNode by && by is not JsonArray { Count: 0 }', prescan)
+        self.assertNotIn("J.", prescan)
+        self.assertRegex(prescan, r"catch \(Exception\)\s*\{\s*//[^\n]*\n\s*return true;")
+        self.assertEqual(source.count("GroupFactory(index, by, cols, reveal, allow, vault)"), 1)
+        equal = source.split("static void Equal(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn('var by = J.StrList(chk, "by") ?? new List<string>();', equal)
+        self.assertRegex(equal, r"(?s)if \(by.Count == 0\).*?return;.*?if \(!ctx.Strict\)\s*\{[^}]*GroupFactory\(")
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--offline", action="store_true", help="skip verbs that need Power BI Desktop")
@@ -9491,7 +9533,7 @@ def main() -> int:
     # A scanner-suite failure must not hide the engine phases below: run
     # them regardless (when the engine exists) and fold the scanner result
     # into the final exit status.
-    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "EngineExitStatusTests", "JobContainmentTests", "FinalizationTests", "IndexHmacAssertionTests"], module=sys.modules[__name__]))
+    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["ChecksInitializationPins", "CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "EngineExitStatusTests", "JobContainmentTests", "FinalizationTests", "IndexHmacAssertionTests"], module=sys.modules[__name__]))
     if not EXE.is_file():
         print("FAIL engine not built: run dotnet publish (see engine/README.md)")
         return 1 if not scanner_tests.wasSuccessful() else 2

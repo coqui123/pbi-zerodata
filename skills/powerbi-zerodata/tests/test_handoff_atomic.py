@@ -130,6 +130,30 @@ class HandoffAtomicTests(unittest.TestCase):
         with open(self.log, "w", encoding="utf-8") as f:
             f.write(line if line.endswith("\n") else line + "\n")
 
+    def test_handoff_indexes_field_usage_once(self):
+        class Usage(dict):
+            visits = 0
+
+            def items(self):
+                for entry in super().items():
+                    self.visits += 1
+                    yield entry
+
+        names = [f"Field{i}" for i in range(50)]
+        objects = [f"+ measure {name}" for name in names]
+        usage = Usage({("measure", "T", f"Field{i}"): [f"Main | Visual{i}"] for i in range(999)})
+        usage["measure", "Other", "Field0"] = ["Other page | Peer"]
+        self._log(json.dumps({"project": self.project.name, "stamp": "2026-01-01", "objects": objects}))
+        with patch.object(handoff, "field_usage", return_value=usage):
+            text = handoff.build(self.ws, self.project)["checklist"]
+        uses = [line.split(": renders", 1)[0] for line in text.splitlines() if ": uses measure " in line]
+        self.assertEqual(set(uses), {f"- [ ] Visual{i}: uses measure {name}" for i, name in enumerate(names)}
+                         | {"- [ ] Peer: uses measure Field0"})
+        self.assertIn("## Other page", text)
+        self.assertEqual([line[6:] for line in text.splitlines() if line.startswith("- [ ] + measure ")],
+                         sorted(objects))
+        self.assertEqual(usage.visits, 1000)
+
     def test_bad_state_and_log_refuse_before_write(self):
         os.makedirs(self.ws.pbz_dir, exist_ok=True)
         with open(self.state, "w", encoding="utf-8") as f:

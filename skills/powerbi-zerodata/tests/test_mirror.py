@@ -296,6 +296,7 @@ def main() -> int:
         grow_to_fit_scenarios(check)
         scoped_edit_guard_scenarios(check)
         scan_disclosure(check)
+        scan_policy_snapshot()
         for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests, PersistedLoaderShapeTests):
             suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
             res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
@@ -1021,6 +1022,38 @@ def scoped_visual_scenarios(check):
 SCAN_LIMIT = 2_000_000
 SCAN_FIGURES = "Totals: $1,234 and 45% and 12,345 rows and 9,876 more " * 20
 
+
+def scan_policy_snapshot():
+    from types import SimpleNamespace
+    from pbz import scan
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = SimpleNamespace(root=tmp)
+        unreadable = Path(tmp, "unreadable.py")
+        unreadable.write_text("", encoding="utf-8")
+
+        def read(path, *args, **kwargs):
+            if Path(path) == unreadable:
+                raise PermissionError(path)
+            return open(path, *args, **kwargs)
+
+        with patch.object(scan, "open", read, create=True), \
+                patch.object(scan.policy_mod, "load", return_value={"sensitive_hosts": ["synthetic.invalid"]}) as load:
+            assert scan.scan(ws, apply=False)["skipped"] == ["unreadable.py"]
+            load.assert_not_called()
+            unreadable.unlink()
+            assert scan.scan(ws, apply=False)["added"] == {"deny": [], "deny_scripts": []}
+            load.assert_not_called()
+            for i in range(100):
+                Path(tmp, f"s{i}.py").write_text("print('synthetic.invalid')" if i == 0 else "pass",
+                                                  encoding="utf-8")
+            result = scan.scan(ws, apply=False)
+            assert result == {
+                "verb": "scan", "added": {"deny": [], "deny_scripts": ["s0.py"]},
+                "reasons": [{"path": "s0.py", "why": "script reads data files, real definitions or a Power BI engine"}],
+                "skipped": [], "walk_errors": [], "truncated_files": [], "incomplete": False,
+            }, result
+            load.assert_called_once_with(ws)
 
 def scan_disclosure(check):
     """A-scan-1 / A-scan-2: scan() discloses skipped reads, walk errors and truncated reads."""
