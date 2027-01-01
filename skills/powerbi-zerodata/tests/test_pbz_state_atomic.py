@@ -1535,5 +1535,45 @@ class T157WitnessTests(unittest.TestCase):
                     for marker in markers:
                         self.assertIn(marker, body)
 
+
+class T158WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_pbz_state_atomic.py": {
+                "test_checked_read_during_atomic_waiver_replacements": (
+                    'audit._save_json',
+                    'audit._load_json',
+                    'read_checked',
+                    'observed',
+                ),
+                "test_kill_after_waiver_temp_preparation": (
+                    '_paused_waiver_save',
+                    '_read_waiver_after_death',
+                    '.kill',
+                    'ready.wait',
+                ),
+                "_paused_waiver_save": (
+                    'audit._save_json',
+                    'os.replace',
+                    'read_bytes',
+                ),
+                "_read_waiver_after_death": (
+                    'audit._load_json',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
 if __name__ == "__main__":
     unittest.main()
