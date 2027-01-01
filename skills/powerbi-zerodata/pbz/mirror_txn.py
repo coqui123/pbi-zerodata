@@ -133,6 +133,15 @@ class _RestoreFail(Exception):
 
 
 _MARKER_STATES = ("in_progress", "failed", "completed")
+_FAILURE_STAGES = frozenset({
+    "invalid", "inspect", "unowned", "unowned-absence", "destination-collision",
+    "quarantine-path", "quarantine-inspect", "quarantine-changed", "cleanup",
+    "rename", "verify", "preservation-collision", "preservation-install",
+    "disappeared", "collision", "enumeration", "artifact",
+    "retained_terminal_unverified", "initialized", "verified", "malformed",
+    "unreadable", "state", "initialize", "transition", "unresolved", "failed",
+    "directory-cleanup",
+})
 _HEX = set("0123456789abcdef")
 
 
@@ -629,8 +638,19 @@ def restore(ws, project, directory, journal, _live=False):
     historical hashes. Every marker and terminal-state transition is a
     candidate-copy save with authoritative reload on failure.
     """
+    failures = []
+
+    def record_failure(index, stage, fallback="failed"):
+        if not isinstance(stage, str) or stage not in _FAILURE_STAGES:
+            stage = fallback
+        failures.append({"entry": index, "stage": stage})
+
+    def result(desired="RECOVERY_REQUIRED"):
+        return {"result": desired, **({"failures": failures} if failures else {})}
+
     if not isinstance(journal, dict) or not isinstance(journal.get("entries"), list):
-        return {"result": "RECOVERY_REQUIRED"}
+        record_failure(None, "malformed")
+        return result()
     # Disk is the authority on recovery and retry: a caller object can be
     # stale when an earlier save published before raising and its reload
     # failed, so persisted markers and terminal state must govern
@@ -642,12 +662,17 @@ def restore(ws, project, directory, journal, _live=False):
         disk = _load_journal(directory)
     except Exception:
         if not _live:
-            return {"result": "RECOVERY_REQUIRED"}
+            record_failure(None, "unreadable")
+            return result()
         disk = copy.deepcopy(journal)
     if disk.get("state") == "ROLLED_BACK":
-        return _reconcile_retained(ws, project, directory, journal)
+        retained = _reconcile_retained(ws, project, directory, journal)
+        if retained["result"] == "RECOVERY_REQUIRED":
+            record_failure(None, "retained_terminal_unverified")
+        return result(retained["result"])
     if disk.get("state") not in ("APPLYING", "RECOVERY_REQUIRED"):
-        return {"result": "RECOVERY_REQUIRED"}
+        record_failure(None, "state")
+        return result()
     authoritative = disk
     _sync_caller(journal, authoritative)
     entries = authoritative["entries"]
@@ -671,22 +696,24 @@ def restore(ws, project, directory, journal, _live=False):
             # Pre-publication failure: no discovery or mutation happened.
             # Unknown authoritative state: fail closed, no further saves.
             _sync_caller(journal, authoritative)
-            return {"result": "RECOVERY_REQUIRED"}
+            record_failure(None, "initialize")
+            return result()
         entries = authoritative["entries"]
     infos, blocked, inventory = _prepass(ws, project, entries)
-    failed = False
     stop = False
     for index in reversed(range(len(entries))):
         if stop:
             break
         entry = authoritative["entries"][index]
         if kinds[index] == "unresolved":
-            failed = True
+            marker = entry.get("recovery") if isinstance(entry, dict) else None
+            stage = marker.get("stage") if isinstance(marker, dict) else None
+            record_failure(index, stage, "unresolved")
             continue
         if kinds[index] == "completed":
             if index in blocked or not _completed_verifies(
                     ws, entry, infos[index]):
-                failed = True
+                record_failure(index, blocked.get(index), "verify")
             continue
         if index in blocked:
             success, stage = False, blocked[index]
@@ -696,44 +723,36 @@ def restore(ws, project, directory, journal, _live=False):
             def complete(candidate, index=index):
                 _set_marker(candidate["entries"][index], "completed", "verified")
             status, authoritative = _transition(directory, authoritative, complete)
-            if status == "retained":
-                # Completion did not publish; the in-progress marker stands.
-                failed = True
-            elif status == "unknown":
-                failed = True
-                stop = True
         else:
-            failed = True
+            record_failure(index, stage)
             def fail(candidate, index=index, stage=stage):
                 _set_marker(candidate["entries"][index], "failed", stage)
             status, authoritative = _transition(directory, authoritative, fail)
-            if status == "unknown":
-                stop = True
+        if status != "adopted":
+            record_failure(index, "transition")
+            stop = status == "unknown"
     if stop:
         _sync_caller(journal, authoritative)
-        return {"result": "RECOVERY_REQUIRED"}
-    if not failed:
-        # ROLLED_BACK only when no unresolved marker remains, no quarantine
-        # artifacts exist, and every entry independently verifies.
-        infos, blocked, _inventory = _prepass(
-            ws, project, authoritative["entries"])
-        if blocked or any(
-                _marker_state(entry) != "completed"
-                or not _completed_verifies(ws, entry, infos[index])
-                for index, entry in enumerate(authoritative["entries"])):
-            failed = True
-    if not failed and not _cleanup_created_dirs(ws, authoritative["entries"]):
-        failed = True
-    desired = "RECOVERY_REQUIRED" if failed else "ROLLED_BACK"
+        return result()
+    if not failures:
+        # Reverify completed entries before publishing ROLLED_BACK.
+        entries = authoritative["entries"]
+        infos, blocked, _inventory = _prepass(ws, project, entries)
+        for index, entry in enumerate(entries):
+            if (index in blocked or _marker_state(entry) != "completed"
+                    or not _completed_verifies(ws, entry, infos[index])):
+                record_failure(index, blocked.get(index), "verify")
+    if not failures and not _cleanup_created_dirs(ws, authoritative["entries"]):
+        record_failure(None, "directory-cleanup")
+    desired = "RECOVERY_REQUIRED" if failures else "ROLLED_BACK"
     status, authoritative = _transition(
         directory, authoritative,
         lambda candidate: candidate.__setitem__("state", desired))
     _sync_caller(journal, authoritative)
     if status == "adopted":
-        return {"result": desired}
-    # Terminal save did not publish, or authoritative state is unknown:
-    # recovery is required and the journal directory is retained.
-    return {"result": "RECOVERY_REQUIRED"}
+        return result(desired)
+    record_failure(None, "transition")
+    return result()
 
 
 def transaction(root, fn, *, ws=None, project=None):

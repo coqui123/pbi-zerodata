@@ -601,6 +601,11 @@ class MirrorTransactionTests(unittest.TestCase):
         with open(external, "rb") as handle:
             self.assertEqual(handle.read(), b"external\r\n")
 
+    def test_restore_success_has_no_failures_key(self):
+        result, _ = self._restore_fixture(b"prior")
+        self.assertEqual(result["result"], "ROLLED_BACK")
+        self.assertNotIn("failures", result)
+
     def _restore_fixture(self, current, recovery=None):
         ws, project, root = self._transaction_fixture()
         path = os.path.join(root, "restore-target.txt")
