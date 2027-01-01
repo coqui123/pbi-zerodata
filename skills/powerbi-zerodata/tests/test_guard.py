@@ -12,14 +12,18 @@ import json
 import os
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.path.join(os.path.dirname(HERE), "pbz", "guard.py")
+_GUARD_WAVE = 8
 
 # PKG-T1-13 accounting records (T14-3). Each evaluated check or skip appends one
 # record; main() derives the summary line and the exit code from the records, and
@@ -94,12 +98,10 @@ _INFRA_ERRORS = (subprocess.TimeoutExpired, AssertionError, UnicodeDecodeError,
                  json.JSONDecodeError, KeyError, TypeError, AttributeError, OSError)
 
 
-def _eval_case(name, event, expect, agent, *, env) -> bool:
+def _case_outcome(name, event, expect, agent, *, env):
     """One decision-table evaluation, contained: subprocess errors, decode/parse
     errors, and malformed response shapes record an infrastructure failure for
-    the case and the evaluation continues with the next case. The outcome is
-    computed inside the containment block; the record is appended exactly once,
-    afterwards, so a reporting error cannot change the tally."""
+    the case without interrupting subsequent evaluations."""
     try:
         out = run(event, agent, env=env)
         if not _shape_ok(out):
@@ -111,10 +113,73 @@ def _eval_case(name, event, expect, agent, *, env) -> bool:
             diag = None if passed else f"FAIL [{agent}] {name}: expected {expect!r}, got {got!r}"
     except _INFRA_ERRORS as exc:
         status, diag, passed = "fail", f"FAIL [{agent}] {name}: infrastructure error {type(exc).__name__}", False
+    return status, diag, passed
+
+
+def _report_case(name, agent, outcome) -> bool:
+    status, diag, passed = outcome
     _record(f"{name} [{agent}]", status)
     if diag is not None:
         print(diag)
     return passed
+
+
+def _eval_case(name, event, expect, agent, *, env) -> bool:
+    return _report_case(name, agent, _case_outcome(name, event, expect, agent, env=env))
+
+
+def _gitbash_path(ws):
+    return "/" + ws[0].lower() + ws[2:].replace("\\", "/")
+
+
+def _case_jobs(cases, env, ws):
+    home_prefix = env["HOME"] + os.sep
+    gitbash_ws = _gitbash_path(ws)
+    for case_index, (name, event, expect) in enumerate(cases):
+        for agent in ("claude", "codex"):
+            case_event = {**event, "session_id": f"guard-{case_index}-{agent}"}
+            home = os.path.join(env["PBZ_PRIVATE_ROOT"], case_event["session_id"])
+            # The hook's fallback logger derives its private store from HOME.
+            private = os.path.join(home, ".pbz-private")
+            os.makedirs(private, exist_ok=True)
+            tool_input = event["tool_input"]
+            path = tool_input.get("file_path")
+            if isinstance(path, str) and path.startswith(home_prefix):
+                case_event["tool_input"] = dict(tool_input, file_path=os.path.join(home, path[len(home_prefix):]))
+            if event["cwd"] == ws:
+                # Workspace denials log below the workspace, so isolate that tree too.
+                case_ws = os.path.join(home, "ws")
+                shutil.copytree(ws, case_ws)
+                case_event["cwd"] = case_ws
+                tool_input = case_event["tool_input"].copy()
+                for key in ("file_path", "path", "command"):
+                    value = tool_input.get(key)
+                    if isinstance(value, str):
+                        tool_input[key] = value.replace(ws, case_ws)
+                path = tool_input.get("file_path")
+                if isinstance(path, str) and path.startswith(gitbash_ws + "/"):
+                    tool_input["file_path"] = _gitbash_path(case_ws) + path[len(gitbash_ws):]
+                case_event["tool_input"] = tool_input
+            case_env = dict(env, PBZ_PRIVATE_ROOT=private, HOME=home, USERPROFILE=home)
+            for key in ("APPDATA", "LOCALAPPDATA"):
+                if env.get(key, "").startswith(home_prefix):
+                    case_env[key] = os.path.join(home, env[key][len(home_prefix):])
+                    os.makedirs(case_env[key], exist_ok=True)
+            yield name, case_event, expect, agent, case_env
+
+
+def _case_waves(jobs):
+    results = [None] * len(jobs)
+    with ThreadPoolExecutor(max_workers=_GUARD_WAVE) as pool:
+        for start in range(0, len(jobs), _GUARD_WAVE):
+            futures = {}
+            for index, (name, event, expect, agent, env) in enumerate(
+                jobs[start:start + _GUARD_WAVE], start
+            ):
+                futures[index] = pool.submit(_case_outcome, name, event, expect, agent, env=env)
+            for index, future in futures.items():
+                results[index] = future.result()
+    return results
 
 
 def _eval_session_start(record_name, label, event, expect_context, *, env) -> bool:
@@ -150,11 +215,36 @@ def _eval_session_start(record_name, label, event, expect_context, *, env) -> bo
 
 
 
+@contextlib.contextmanager
+def _ensure_sys_path(path):
+    if path in sys.path:
+        yield
+        return
+    sys.path.insert(0, path)
+    try:
+        yield
+    finally:
+        sys.path.remove(path)
+
+
+_MOUNT_POINT_TAG = 0xA0000003  # Windows IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _unlink_junctions(root):
+    """Prune junctions even when fixture construction raised after creating one."""
+    with os.scandir(root) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if getattr(info, "st_reparse_tag", None) == _MOUNT_POINT_TAG:
+                os.rmdir(entry.path)
+            elif stat.S_ISDIR(info.st_mode) and not entry.is_symlink():
+                _unlink_junctions(entry.path)
+
+
 def _mklink(link, target):
     """Junction helper. A missing mklink prints SKIP and returns a failed result; an unexpected creation failure propagates instead of returning."""
-    import sys
-    sys.path.insert(0, HERE)
-    from _junction import make_junction
+    with _ensure_sys_path(HERE):
+        from _junction import make_junction
     class _Result:
         returncode = 0
     if not make_junction(None, link, target):
@@ -557,7 +647,17 @@ def _glob_regex_cache():
 def main() -> int:
     _RECORDS.clear()
     _collect("accounting self-checks", _accounting_self_checks())
-    tmp = tempfile.mkdtemp(prefix="pbzguard-")
+    tmp = None
+    try:
+        tmp = tempfile.mkdtemp(prefix="pbzguard-")
+        return _main(tmp)
+    finally:
+        if tmp is not None:
+            _unlink_junctions(tmp)
+            shutil.rmtree(tmp)
+
+
+def _main(tmp) -> int:
     d = build(tmp)
     ws, syn, other = d["ws"], d["syn"], d["other"]
     j = os.path.join
@@ -602,7 +702,7 @@ def main() -> int:
         ("read notes", pre("Read", {"file_path": j(ws, "notes.md")}, ws), None),
         ("read png", pre("Read", {"file_path": j(ws, "shot.png")}, ws), "Data-bearing"),
         ("relative real tmdl", pre("Read", {"file_path": "Demo.SemanticModel/definition/tables/T.tmdl"}, ws), "definition files"),
-        ("gitbash path", pre("Read", {"file_path": "/" + ws[0].lower() + ws[2:].replace("\\", "/") + "/data.xlsx"}, ws), "Data-bearing"),
+        ("gitbash path", pre("Read", {"file_path": _gitbash_path(ws) + "/data.xlsx"}, ws), "Data-bearing"),
         ("grep ws root", pre("Grep", {"pattern": "x", "path": ws}, ws), "Content search"),
         ("grep mirror", pre("Grep", {"pattern": "x", "path": j(ws, "pbz-workspace")}, ws), None),
         ("grep py only", pre("Grep", {"pattern": "x", "path": ws, "glob": "*.py"}, ws), None),
@@ -684,9 +784,9 @@ def main() -> int:
     ]
 
     _loop_mark = len(_RECORDS)
-    for name, event, expect in cases:
-        for agent in ("claude", "codex"):
-            _eval_case(name, event, expect, agent, env=env)
+    jobs = list(_case_jobs(cases, env, ws))
+    for (name, _, _, agent, _), outcome in zip(jobs, _case_waves(jobs), strict=True):
+        _report_case(name, agent, outcome)
     loop_records = list(_RECORDS[_loop_mark:])
 
     empty_stdin = subprocess.run([sys.executable, "-I", "-S", GUARD, "--agent", "claude"],
@@ -763,11 +863,11 @@ def _private_root_memo() -> tuple[int, int, int]:
     Returns (failures, checks, skips) derived from the records this helper added.
     """
     skill = os.path.dirname(HERE)
-    sys.path.insert(0, skill)
-    from pbz import guard
+    with _ensure_sys_path(skill):
+        from pbz import guard
     from unittest.mock import patch
 
-    tmp = tempfile.mkdtemp(prefix="pbzguard-memo-")
+    tmp = None
     failures = 0
     checks = 0
     _entry = len(_RECORDS)
@@ -909,6 +1009,7 @@ def _private_root_memo() -> tuple[int, int, int]:
     _record("memo check: discarded warm-loop global_denied results",
             "fail" if failures > _f else "pass")
     try:
+        tmp = tempfile.mkdtemp(prefix="pbzguard-memo-")
         store = os.path.join(tmp, "store")
         os.makedirs(store)
         note = os.path.join(store, "note.txt")
@@ -1510,6 +1611,9 @@ def _private_root_memo() -> tuple[int, int, int]:
         else:
             os.environ["PBZ_PRIVATE_ROOT"] = previous
         guard._PRIVATE["stamp"] = None
+        if tmp is not None:
+            _unlink_junctions(tmp)
+            shutil.rmtree(tmp)
     return _tally_since(_entry)
 
 
@@ -1519,17 +1623,17 @@ def _link_dotdot() -> tuple[int, int, int]:
     Returns (failures, checks, skips) derived from the records this helper added.
     """
     skill = os.path.dirname(HERE)
-    sys.path.insert(0, skill)
-    from pbz import guard
-    sys.path.insert(0, HERE)
-    from _junction import make_junction
+    with _ensure_sys_path(skill):
+        from pbz import guard
+    with _ensure_sys_path(HERE):
+        from _junction import make_junction
 
     failures = 0
     checks = 0
     _entry = len(_RECORDS)
-    tmp = tempfile.mkdtemp(prefix="pbzguard-dotdot-")
-    links: list[str] = []
+    tmp = None
     try:
+        tmp = tempfile.mkdtemp(prefix="pbzguard-dotdot-")
         checks += 1
         _f = failures
         plain = guard.norm(os.path.join(tmp, "a", "..", "b"))
@@ -1550,7 +1654,6 @@ def _link_dotdot() -> tuple[int, int, int]:
             print("SKIP link dotdot junction")
             _record("link dotdot unavailable", "skip")
             return _tally_since(_entry)
-        links.append(link)
         escaped = os.path.join(mirror, "link", "..", "secret.txt")
         checks += 1
         _f = failures
@@ -1567,7 +1670,6 @@ def _link_dotdot() -> tuple[int, int, int]:
             print("SKIP short-name link junction")
             _record("link dotdot unavailable", "skip")
             return _tally_since(_entry)
-        links.append(short_link)
         checks += 1
         _f = failures
         got = guard.norm(os.path.join(short, "link", "..", "secret.txt"))
@@ -1602,7 +1704,6 @@ def _link_dotdot() -> tuple[int, int, int]:
             print("SKIP outside junction")
             _record("link dotdot unavailable", "skip")
             return _tally_since(_entry)
-        links.append(jump)
         via_model = os.path.join(tmp, "jump", "..", "ws", "Sales.SemanticModel", "definition", "model.tmdl")
         _pair1_mark = len(_RECORDS)
         checks += 1
@@ -1657,7 +1758,6 @@ def _link_dotdot() -> tuple[int, int, int]:
             print("SKIP mirror workspace junction")
             _record("link dotdot skip: mirror workspace junction", "skip")
         else:
-            links.append(jump_in)
             note = os.path.join(jump_in, "note.txt")
             checks += 1
             _f = failures
@@ -1691,7 +1791,6 @@ def _link_dotdot() -> tuple[int, int, int]:
             print("SKIP junction workspace root")
             _record("link dotdot skip: junction workspace root", "skip")
         else:
-            links.append(via)
             child = os.path.join(via, "child")
             os.makedirs(os.path.join(child, ".pbz"))
             with open(os.path.join(child, ".pbz", "policy.json"), "w", encoding="utf-8") as handle:
@@ -1717,7 +1816,6 @@ def _link_dotdot() -> tuple[int, int, int]:
                 print("SKIP junction inside a junction workspace")
                 _record("link dotdot skip: junction inside a junction workspace", "skip")
             else:
-                links.append(via_jump)
                 checks += 1
                 _f = failures
                 guard._ROOT.clear()
@@ -1728,12 +1826,9 @@ def _link_dotdot() -> tuple[int, int, int]:
                     print(f"FAIL nested root inside a junction workspace was allowed: {reason}")
                 _record("link check: nested root inside a junction workspace was allo", "fail" if failures > _f else "pass")
     finally:
-        for link in links:
-            try:
-                os.rmdir(link)
-            except OSError:
-                pass
-        shutil.rmtree(tmp, ignore_errors=True)
+        if tmp is not None:
+            _unlink_junctions(tmp)
+            shutil.rmtree(tmp)
     return _tally_since(_entry)
 
 
@@ -1744,18 +1839,18 @@ def _log_junction() -> tuple[int, int, int]:
     A missing mklink skips with (0, 0, 1).
     """
     skill = os.path.dirname(HERE)
-    sys.path.insert(0, skill)
-    from pbz import guard
-    sys.path.insert(0, HERE)
-    from _junction import make_junction
+    with _ensure_sys_path(skill):
+        from pbz import guard
+    with _ensure_sys_path(HERE):
+        from _junction import make_junction
 
     failures = 0
     checks = 0
     _entry = len(_RECORDS)
-    tmp = tempfile.mkdtemp(prefix="pbzguard-log-")
+    tmp = None
     previous = guard.PRIVATE_ROOT
-    links: list[str] = []
     try:
+        tmp = tempfile.mkdtemp(prefix="pbzguard-log-")
         private = os.path.join(tmp, "private")
         outside = os.path.join(tmp, "outside")
         os.makedirs(private)
@@ -1766,7 +1861,6 @@ def _log_junction() -> tuple[int, int, int]:
             print("SKIP")
             _record("log junction unavailable", "skip")
             return _tally_since(_entry)
-        links.append(link)
         guard.log(None, "agent", "tool", "deny")
         checks += 1
         _f = failures
@@ -1778,7 +1872,6 @@ def _log_junction() -> tuple[int, int, int]:
             print(f"FAIL guard.log followed the guard-log junction: {leaked}")
         _record("log check: guard log followed the guard log junction", "fail" if failures > _f else "pass")
         os.rmdir(link)
-        links.remove(link)
         os.makedirs(link)
         guard.log(None, "agent", "tool", "deny")
         checks += 1
@@ -1790,12 +1883,9 @@ def _log_junction() -> tuple[int, int, int]:
         _record("log check: guard log did not write private guard log guard", "fail" if failures > _f else "pass")
     finally:
         guard.PRIVATE_ROOT = previous
-        for item in links:
-            try:
-                os.rmdir(item)
-            except OSError:
-                pass
-        shutil.rmtree(tmp, ignore_errors=True)
+        if tmp is not None:
+            _unlink_junctions(tmp)
+            shutil.rmtree(tmp)
     return _tally_since(_entry)
 
 
@@ -1806,16 +1896,17 @@ def _new_item_link_outside() -> tuple[int, int, int]:
     skips) derived from the records this helper added.
     """
     skill = os.path.dirname(HERE)
-    sys.path.insert(0, skill)
-    from pbz import guard
+    with _ensure_sys_path(skill):
+        from pbz import guard
 
     failures = 0
     checks = 0
     _entry = len(_RECORDS)
-    private = tempfile.mkdtemp(prefix="pbzguard-priv-")
-    cwd = tempfile.mkdtemp(prefix="pbzguard-cwd-")
+    private = cwd = None
     previous = os.environ.get("PBZ_PRIVATE_ROOT")
     try:
+        private = tempfile.mkdtemp(prefix="pbzguard-priv-")
+        cwd = tempfile.mkdtemp(prefix="pbzguard-cwd-")
         os.environ["PBZ_PRIVATE_ROOT"] = private
         guard._PRIVATE["stamp"] = None
         link = os.path.join(cwd, "link")
@@ -1848,8 +1939,14 @@ def _new_item_link_outside() -> tuple[int, int, int]:
         else:
             os.environ["PBZ_PRIVATE_ROOT"] = previous
         guard._PRIVATE["stamp"] = None
-        shutil.rmtree(private, ignore_errors=True)
-        shutil.rmtree(cwd, ignore_errors=True)
+        try:
+            if cwd is not None:
+                _unlink_junctions(cwd)
+                shutil.rmtree(cwd)
+        finally:
+            if private is not None:
+                _unlink_junctions(private)
+                shutil.rmtree(private)
     return _tally_since(_entry)
 
 
@@ -1861,16 +1958,17 @@ def test_guard_launches_use_fixture_private_root():
     with tempfile.TemporaryDirectory(prefix="pbzguard-env-") as tmp:
         fixture_root = os.path.join(tmp, "private")
         os.makedirs(fixture_root)
-        roots = {"run()": set(), "empty stdin": set()}
+        roots = {"run()": {}, "empty stdin": set()}
 
         def spy(args, *, input, **kwargs):
             env = kwargs.get("env")
             launch = "empty stdin" if input == b"" else "run()"
-            roots[launch].add(
-                "<no explicit env>" if env is None else env.get("PBZ_PRIVATE_ROOT")
-            )
-            if input == b"":
+            root = env.get("PBZ_PRIVATE_ROOT") if env is not None else None
+            if launch == "empty stdin":
+                roots[launch].add(root)
                 raise EmptyStdinSeen
+            session_id = json.loads(input)["session_id"]
+            roots[launch][session_id] = root
             return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
 
         with (
@@ -1890,8 +1988,42 @@ def test_guard_launches_use_fixture_private_root():
             except EmptyStdinSeen:
                 pass
 
-        expected = {launch: {fixture_root} for launch in roots}
-        assert roots == expected, f"Expected explicit fixture PBZ_PRIVATE_ROOT for both launches, got {roots}"
+        assert roots["empty stdin"] == {fixture_root}, roots
+        assert roots["run()"], roots
+        assert all(root == os.path.join(fixture_root, session_id, ".pbz-private")
+                   for session_id, root in roots["run()"].items()), roots
+        assert not os.path.exists(tmp), tmp
+
+
+def test_guard_wave_matches_sequential_subset():
+    with tempfile.TemporaryDirectory(prefix="pbzguard-control-") as tmp:
+        workspaces = build(tmp)
+        ws, other = workspaces["ws"], workspaces["other"]
+        home = os.path.join(tmp, "home")
+        env = dict(os.environ, PBZ_PRIVATE_ROOT=os.path.join(tmp, "private"), HOME=home, USERPROFILE=home)
+        cases = [
+            ("workspace allow", pre("Read", {"file_path": "notes.md"}, ws), None),
+            ("workspace deny", pre("Read", {"file_path": "data.xlsx"}, ws), "Data-bearing"),
+            ("global deny", pre("Bash", {"command": "python -c 'import pyadomd'"}, other), "engine"),
+        ]
+        jobs = list(_case_jobs(cases, env, ws))
+        sequential = [_case_outcome(name, event, expect, agent, env=case_env)
+                      for name, event, expect, agent, case_env in jobs]
+        actual = _case_waves(jobs)
+        assert actual == sequential, (actual, sequential)
+        assert all(passed for _, _, passed in actual), actual
+        for _, event, expect, agent, case_env in jobs:
+            if expect is None:
+                continue
+            if expect == "engine":
+                log = Path(case_env["PBZ_PRIVATE_ROOT"], "guard-log", "guard.log")
+            else:
+                log = Path(event["cwd"], ".pbz", "logs", "guard.log")
+            lines = log.read_text(encoding="utf-8").splitlines()
+            assert len(lines) == 2, lines
+            for line in lines:
+                fields = line.split("\t")
+                assert len(fields) == 4 and fields[1:3] == [agent, event["tool_name"]], line
 
 
 class T310T1411WitnessTests(__import__("unittest").TestCase):
@@ -1977,4 +2109,5 @@ class T310T147WitnessTests(__import__("unittest").TestCase):
 
 if __name__ == "__main__":
     test_guard_launches_use_fixture_private_root()
+    test_guard_wave_matches_sequential_subset()
     sys.exit(main())
