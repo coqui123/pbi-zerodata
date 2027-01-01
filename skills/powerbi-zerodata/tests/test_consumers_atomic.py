@@ -416,6 +416,74 @@ class ConsumersAtomicTests(unittest.TestCase):
         with patch("os.stat", side_effect=OSError("stat")):
             self.assertEqual(consumers._signature({"kind": "queries", "path": path}), "missing")
 
+    # PKG-T4-01 GREEN T19-5
+    def _assert_commit_files(self, before, added=(), removed=()):
+        after = _bytes(self.ws.private)
+        self.assertEqual(set(after), (set(before) - set(removed)) | set(added))
+        for path in before.keys() - set(removed):
+            self.assertEqual(after[path], before[path])
+        for root in (self.ws.root, self.ws.private):
+            self.assertEqual(list(Path(root).rglob("*.pbz-tmp")), [])
+
+    def test_add_commits_registry_and_cache(self):
+        consumers.add(self.ws, self.project, objects=["Sales"], label="Existing")
+        before = json.loads(self._reg())["consumers"]
+        private = _bytes(self.ws.private)
+        result = consumers.add(self.ws, self.project, objects=["[Total Sales]"], label="New")
+        entries = json.loads(self._reg())["consumers"]
+        new = next(e for e in entries if e["id"] == result["id"])
+        self.assertEqual([e for e in entries if e != new], before)
+        self.assertEqual((new["kind"], new["label"], new["objects"]),
+                         ("manual", "New", ["[Total Sales]"]))
+        path = Path(consumers._cache_path(self.ws, new["id"]))
+        cache = json.loads(path.read_bytes())["result"]
+        self.assertEqual(cache["status"], "ok")
+        self.assertEqual([(r["k"], r["n"]) for r in cache["refs"]], [("object", "[Total Sales]")])
+        self._assert_commit_files(private, added=[os.path.relpath(path, self.ws.private)])
+
+    def test_remove_commits_registry_and_cache(self):
+        keep = consumers.add(self.ws, self.project, objects=["Sales"], label="Keep")
+        drop = consumers.add(self.ws, self.project, objects=["[Total Sales]"], label="Drop")
+        kept = next(e for e in json.loads(self._reg())["consumers"] if e["id"] == keep["id"])
+        path = Path(consumers._cache_path(self.ws, drop["id"]))
+        self.assertTrue(path.is_file())
+        private = _bytes(self.ws.private)
+        result = consumers.remove(self.ws, drop["id"])
+        self.assertEqual(result["consumer_removed"], drop["id"])
+        self.assertEqual(json.loads(self._reg())["consumers"], [kept])
+        self.assertFalse(path.exists())
+        self._assert_commit_files(private, removed=[os.path.relpath(path, self.ws.private)])
+
+    def test_discover_commits_batch_registry_and_cache(self):
+        consumers.add(self.ws, self.project, objects=["Sales"], label="Existing")
+        before = json.loads(self._reg())["consumers"]
+        private = _bytes(self.ws.private)
+        folder = Path(self.tmp.name, "found")
+        for name, catalog in (("A", "Parity"), ("B", "Parity"), ("Other", "Unrelated")):
+            report = folder / f"{name}.Report"
+            report.mkdir(parents=True)
+            (report / "definition.pbir").write_text(json.dumps({"datasetReference": {"byConnection": {
+                "connectionString": f"Data Source=localhost;Initial Catalog={catalog}"}}}), encoding="utf-8")
+
+        result = consumers.discover(self.ws, self.project, str(folder), add_matches=True)
+        entries = json.loads(self._reg())["consumers"]
+        added = {e["id"]: e for e in entries if e not in before}
+        self.assertCountEqual(result["added"], list(added))
+        self.assertEqual([e for e in entries if e["id"] not in added], before)
+        self.assertCountEqual([e["path"] for e in added.values()],
+                              [str(folder / f"{name}.Report") for name in ("A", "B")])
+        paths = []
+        for row in result["candidates"]:
+            entry = added[row["registered"]]
+            self.assertEqual((entry["kind"], entry["path"]), ("pbir", str(folder / row["path"])))
+            path = Path(consumers._cache_path(self.ws, entry["id"]))
+            cache = json.loads(path.read_bytes())["result"]
+            self.assertEqual(cache["status"], "ok")
+            self.assertEqual(cache["report_names"], [Path(entry["path"]).stem])
+            paths.append(os.path.relpath(path, self.ws.private))
+        self.assertEqual(len(set(paths)), 2)
+        self._assert_commit_files(private, added=paths)
+
 
 if __name__ == "__main__":
     unittest.main()
