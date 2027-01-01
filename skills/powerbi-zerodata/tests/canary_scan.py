@@ -238,9 +238,8 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
                     try:
                         data = read(path)
                         result['files'] += 1
-                        if any(p.search(t) for p in patterns for t in
-                               (data.decode('latin-1'),
-                                data.decode('utf-16-le', 'ignore'))):
+                        texts = (data.decode('latin-1'), data.decode('utf-16-le', 'ignore'))
+                        if any(p.search(t) for p in patterns for t in texts):
                             fail(path, 'canary')
                     except OSError:
                         fail(path, 'read error')
