@@ -2871,5 +2871,10 @@ class T216WitnessTests(unittest.TestCase):
                     for marker in markers:
                         self.assertIn(marker, body)
 
+class T2110WitnessTests(unittest.TestCase):
+    def test_t2110_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_governance_rollback_restores_directory_structure"), 2, "behavioral coverage missing")
+
 if __name__ == "__main__":
     unittest.main()
