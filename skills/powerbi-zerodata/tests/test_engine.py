@@ -5112,8 +5112,8 @@ return 0;
            {"docs": docs})
 
     # E13-4 supplementary wiring pin: Run itself needs a live connection, so pin that both
-    # branches feed database, table, and partition names into the counting path as a list,
-    # with no deduplication before counting.
+    # branches feed object names into the counting path. Repeated table requests are
+    # collapsed by resolved name, while shared names of distinct objects are counted.
     refresh_src = (S / "engine" / "Refresh.cs").read_text("utf-8")
 
     def _cs_body(src: str, signature: str) -> str:
@@ -5132,20 +5132,29 @@ return 0;
         return ""
 
     run_body = _cs_body(refresh_src, "public static JsonObject Run(Req req, Ctx ctx)")
+    compact_run = " ".join(run_body.split())
     expect("E13-4 wiring: Run collects candidates into a List<string>",
            "var candidates = new List<string>();" in run_body, {"body_found": bool(run_body)})
     expect("E13-4 wiring: database name feeds the counting path",
            "Allow(candidates, dbName);" in run_body, {"body_found": bool(run_body)})
     expect("E13-4 wiring: all-tables branch feeds table names",
            "Allow(candidates, t.Name);" in run_body, {"body_found": bool(run_body)})
-    expect("E13-4 wiring: requested-subset branch feeds table names",
-           "Allow(candidates, n);" in run_body, {"body_found": bool(run_body)})
+    expect("E13-4 wiring: requested-subset branch feeds resolved tables",
+           "else { foreach (var tm in distinctTables) { Allow(candidates, tm.Name); "
+           "foreach (var p in tm.Partitions) Allow(candidates, p.Name); } }" in compact_run,
+           {"body_found": bool(run_body)})
     expect("E13-4 wiring: both branches feed partition names",
            run_body.count("Allow(candidates, p.Name);") == 2,
            {"count": run_body.count("Allow(candidates, p.Name);")})
-    expect("E13-4 wiring: candidates reach DurationObjects without deduplication",
-           "DurationObjects(hits, candidates)" in run_body
-           and "new HashSet" not in run_body and ".Distinct(" not in run_body,
+    expect("E13-4 wiring: ordinal set deduplicates resolved tables before counting candidates",
+           "var resolved = tables.Select(t => conn.Meta.FindTable(t)).ToList();" in run_body
+           and "var seen = new HashSet<string>(StringComparer.Ordinal); "
+           "foreach (var tm in resolved) { if (!seen.Add(tm!.Name)) continue; "
+           "names.Add(tm.Name); distinctTables.Add(tm); }" in compact_run
+           and "DurationObjects(hits, candidates)" in run_body
+           and ".Distinct(" not in run_body
+           and "if (Printable(name)) candidates.Add(name);" in _cs_body(
+               refresh_src, "static void Allow(List<string> candidates, string name)"),
            {"body_found": bool(run_body)})
 
 

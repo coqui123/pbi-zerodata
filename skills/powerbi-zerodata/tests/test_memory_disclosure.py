@@ -126,6 +126,7 @@ class MemoryDisclosureFixtureTests(unittest.TestCase):
             pol = policy.load(fresh)
             pol["disclosure"] = "strict"
             policy.save(fresh, pol)
+            excluded.update(f"private/{path.name}" for path in Path(fresh.private).glob("tokens.*"))
             expected = snapshot(root, fresh.private)
 
         mutators = {name: getattr(MemoryDisclosureTests, name) for name in (
@@ -135,6 +136,7 @@ class MemoryDisclosureFixtureTests(unittest.TestCase):
 
         def exercise(case):
             ws, project = case.ws, case.project
+            self.assertEqual(list(Path(ws.private).glob("tokens.*")), [])
             actual = snapshot(ws.root, ws.private)
             self.assertEqual(actual.keys(), expected.keys())
             differences = [path for path in actual if actual[path] != expected[path]]
@@ -210,6 +212,8 @@ class MemoryDisclosureTests(unittest.TestCase):
         private = os.path.join(self.tmp.name, "private")
         shutil.copytree(self.template.root, root)
         shutil.copytree(self.template.private, private)
+        for path in Path(private).glob("tokens.*"):
+            path.unlink()
         self.ws = common.Workspace(root)
         self.ws.private = private
         self.project = self.ws.project()
