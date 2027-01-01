@@ -2824,10 +2824,6 @@ with ExitStack() as stack:
                 self.engine.assert_called_once_with("ping", {})
                 self.assertEqual(self.result.read_bytes(), foreign)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX child cleanup")
-    def test_case_30_unconfirmed_timeout_retains_prepared_journal(self):
-        self._assert_native_timeout_kill_retry(superseding=False, fail_twice=True)
-
     def test_case_31_payload_state_on_engine_return_paths(self):
         from pbz import common, engine
         from unittest.mock import Mock
@@ -4040,6 +4036,7 @@ with ExitStack() as stack:
 
     @unittest.skipUnless(os.name == "posix", "POSIX native cleanup faults")
     def test_case_30_timeout_retries_child_kill_before_confirming_exit(self):
+        """Cover case 30 timeout retries, including case 30 unconfirmed timeout."""
         for superseding, fail_twice in ((False, True), (False, False), (True, True)):
             with self.subTest(superseding=superseding, fail_twice=fail_twice):
                 self._assert_native_timeout_kill_retry(superseding, fail_twice)
@@ -4674,13 +4671,10 @@ hooks = {{"CreateFileW": create_file}}
 
     @unittest.skipUnless(os.name == "nt", "Windows share-mode lock acquisition")
     def test_case_10_windows_preflight_and_read_only_open_retry_sharing_violation(self):
+        """Cases 10 and 33 cover sharing retries in both open steps."""
         for step_two in (False, True):
             with self.subTest(step_two=step_two):
                 self._assert_windows_sharing_retry(step_two=step_two)
-
-    @unittest.skipUnless(os.name == "nt", "Windows read-only share-mode lock acquisition")
-    def test_case_33_windows_step_two_retries_sharing_violation(self):
-        self._assert_windows_sharing_retry(step_two=True)
 
     @unittest.skipUnless(os.name == "nt", "Windows access-denied lock opens")
     def test_case_10_windows_denied_reader_refuses_while_writer_holds_name(self):
