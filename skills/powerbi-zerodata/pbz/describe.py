@@ -142,15 +142,15 @@ def describe(ws, project, target: str | None, unsafe: bool = False) -> dict:
     stored = index_store.load(ws.private, project.name)
     clf = Classifier(model, ws.private, policy_mod.load(ws), project.name, stored=stored)
     summ = _index_summary(ws, project, stored=stored)
-    usage = field_usage(project, model)
     kind, table, name = _parse_target(target)
     if kind == "name" and name in model.tables:
-        return _table(model, clf, summ, usage, model.tables[name],
+        return _table(model, clf, summ, model.tables[name],
                       tm=tokens.TokenMap(ws.private) if unsafe else None)
     if kind == "name" and model.measure(name) or kind == "measure":
         m = model.measure(name)
         if not m:
             raise PbzError("NOT_FOUND", target)
+        usage = field_usage(project, model)
         measure_refs = {f"[{m.name}]", f"{m.table}[{m.name}]"}
         dependents = sorted(f"[{x.name}]" for x in model.all_measures()
                             if x.name != m.name
@@ -173,11 +173,13 @@ def describe(ws, project, target: str | None, unsafe: bool = False) -> dict:
         col = model.column(table, name)
         if not col:
             raise PbzError("NOT_FOUND", target)
+        usage = field_usage(project, model)
         return {"verb": "describe", **_column(model, clf, summ, col),
                 "used_by_visuals": usage.get(("column", col.table, col.name), [])}
     if kind == "name":
         hits = [c for c in model.all_columns() if c.name.lower() == name.lower()]
         if len(hits) == 1:
+            usage = field_usage(project, model)
             return {"verb": "describe", **_column(model, clf, summ, hits[0]),
                     "used_by_visuals": usage.get(("column", hits[0].table, hits[0].name), [])}
     raise PbzError("NOT_FOUND", target)
@@ -203,7 +205,7 @@ def _column(model, clf, summ, col) -> dict:
     return out
 
 
-def _table(model, clf, summ, usage, t, *, tm=None) -> dict:
+def _table(model, clf, summ, t, *, tm=None) -> dict:
     src = []
     for pname, pkind, expr in t.partitions:
         funcs = sorted(set(re.findall(r"\b((?:[A-Z][A-Za-z]+\.)+[A-Z][A-Za-z]+)\s*\(", expr)))
