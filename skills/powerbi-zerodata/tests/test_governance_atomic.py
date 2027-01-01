@@ -234,6 +234,33 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                 self.target.parent.rmdir()
                 self.target.parent.parent.rmdir()
 
+    def test_cleanup_rejects_trust_root_swapped_after_restore(self):
+        external = self.base / "external"
+        external_candidate = external / self.target.parent.relative_to(self.root)
+        external_candidate.mkdir(parents=True)
+        saved_root = self.base / "saved-trust"
+        redirect = self.base / "redirect"
+        try:
+            redirect.symlink_to(external, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"directory symlinks unavailable: {error}")
+        remove = os.remove
+
+        def restore(path):
+            remove(path)
+            if path == str(self.target):
+                self.root.rename(saved_root)
+                redirect.rename(self.root)
+
+        self.fail_replace_at_stop()
+        with patch.object(common.os, "remove", side_effect=restore):
+            with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
+                self.commit()
+        self.assertIn(f"{self.target.parent}:directory cleanup failed", caught.exception.detail)
+        self.assertTrue(external_candidate.is_dir())
+        self.assertEqual(list(external_candidate.iterdir()), [])
+        self.assertFalse((saved_root / self.target.relative_to(self.root)).exists())
+
     def test_unexpected_cleanup_errors_and_private_message(self):
         for private, error in ((False, PermissionError()),
                                (False, OSError(errno.ENOTEMPTY, "empty")),

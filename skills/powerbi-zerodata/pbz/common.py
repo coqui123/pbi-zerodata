@@ -893,7 +893,13 @@ def _commit_dir_stat(path: str) -> os.stat_result | None:
         return None
 
 
-def _commit_plain_chain(chain: list[str]) -> bool:
+def _commit_plain_chain(chain: list[str], root: str, identity: tuple[int, int] | None) -> bool:
+    try:
+        info = os.lstat(root)
+    except OSError:
+        raise PbzError("UNSAFE_PATH", "directory cleanup could not verify the trust root") from None
+    if (info.st_dev, info.st_ino) != identity:
+        raise PbzError("UNSAFE_PATH", "directory cleanup encountered a changed trust root")
     for parent in reversed(chain):
         info = os.lstat(parent)
         if (stat.S_ISLNK(info.st_mode)
@@ -905,12 +911,13 @@ def _commit_plain_chain(chain: list[str]) -> bool:
     return True
 
 
-def _commit_remove_dir(chain: list[str], unresolved: bool) -> None:
+def _commit_remove_dir(chain: list[str], root: str, identity: tuple[int, int] | None,
+                       unresolved: bool) -> None:
     import errno
 
     path = chain[0]
     try:
-        if not _commit_plain_chain(chain):
+        if not _commit_plain_chain(chain, root, identity):
             return
         try:
             os.rmdir(path)
@@ -918,7 +925,7 @@ def _commit_remove_dir(chain: list[str], unresolved: bool) -> None:
             if (error.errno not in (errno.ENOTEMPTY, errno.EEXIST)
                     and getattr(error, "winerror", None) != 145):
                 raise
-            if _commit_plain_chain(chain) and (not os.listdir(path) or unresolved):
+            if _commit_plain_chain(chain, root, identity) and (not os.listdir(path) or unresolved):
                 raise
     except OSError as error:
         if (isinstance(error, (FileNotFoundError, NotADirectoryError))
@@ -969,7 +976,7 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
     done: list[str] = []
     versions = dict(snap)
     written = {}
-    cleanup_candidates: dict[str, list[str]] = {}
+    cleanup_candidates: dict[str, tuple[list[str], str, tuple[int, int] | None]] = {}
     unresolved: set[str] = set()
     try:
         for op in checked:
@@ -995,18 +1002,28 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
                     else:
                         write_bytes(path, op[2], root=op_root)
                 finally:
+                    cleanup_root = os.path.abspath(op_root) if missing else ""
+                    identity = None
+                    if missing:
+                        try:
+                            root_info = _commit_dir_stat(cleanup_root)
+                            if root_info is not None:
+                                identity = (root_info.st_dev, root_info.st_ino)
+                        except OSError as error:
+                            probe_error = error
                     for index, parent in missing:
                         key = os.path.normcase(parent)
+                        candidate = (ancestors[index:], cleanup_root, identity)
                         try:
                             info = _commit_dir_stat(parent)
                             if (info is not None and stat.S_ISDIR(info.st_mode)
                                     and getattr(info, "st_reparse_tag", None) not in _LINK_TAGS
                                     and not _reparse_link(parent)):
-                                cleanup_candidates.setdefault(key, ancestors[index:])
+                                cleanup_candidates.setdefault(key, candidate)
                         except OSError as error:
                             if probe_error is None:
                                 probe_error = error
-                            cleanup_candidates.setdefault(key, ancestors[index:])
+                            cleanup_candidates.setdefault(key, candidate)
                             unresolved.add(key)
             else:
                 probe_error = None
@@ -1053,9 +1070,9 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
                 restore_fail.append(f"{path}:{type(e).__name__}")
         file_failures = len(restore_fail)
         for key in sorted(cleanup_candidates, key=lambda path: path.count(os.sep), reverse=True):
-            chain = cleanup_candidates[key]
+            chain, cleanup_root, identity = cleanup_candidates[key]
             try:
-                _commit_remove_dir(chain, key in unresolved)
+                _commit_remove_dir(chain, cleanup_root, identity, key in unresolved)
             except Exception as e:
                 restore_fail.append(f"{chain[0]}:directory cleanup failed ({type(e).__name__})")
         if restore_fail:
