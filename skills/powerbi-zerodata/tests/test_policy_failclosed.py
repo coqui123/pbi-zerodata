@@ -158,23 +158,24 @@ class PolicyFailClosedTests(unittest.TestCase):
         self.assertEqual(policy.load(self.ws)["disclosure"], "shape")
         self.assertIsNone(guard.classify_path(os.path.join(self.ws.mirror, "X.SemanticModel", "definition", "model.tmdl")))
         for body in ({}, {"synthetic": True}, {"version": 1, "note": "kept"}):
-            _reset()
-            policy.save(self.ws, {"version": 1, **body} if body else {"version": 1})
-            if body == {}:
-                with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
-                    handle.write("{}")
-            elif body == {"synthetic": True}:
-                with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
-                    handle.write(json.dumps({"synthetic": True}))
-            else:
-                with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
-                    handle.write(json.dumps(body))
+            with open(self.ws.policy_path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(body))
             _reset()
             loaded = policy.load(self.ws)
-            self.assertTrue(policy.security_values_ok(json.loads(open(self.ws.policy_path, encoding="utf-8").read())))
-            self.assertTrue(guard.security_values_ok(json.loads(open(self.ws.policy_path, encoding="utf-8").read())))
+            with open(self.ws.policy_path, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            self.assertTrue(policy.security_values_ok(raw))
+            self.assertTrue(guard.security_values_ok(raw))
             if "note" in body:
                 self.assertEqual(loaded["note"], "kept")
+
+    def test_valid_policy_save_load_round_trip(self):
+        policy.save(self.ws, {"version": 1, "synthetic": True, "note": "kept"})
+        _reset()
+        loaded = policy.load(self.ws)
+        self.assertEqual(loaded["version"], 1)
+        self.assertTrue(loaded["synthetic"])
+        self.assertEqual(loaded["note"], "kept")
 
     def test_invalid_values_refuse_and_lock_down(self):
         samples = [
@@ -683,8 +684,13 @@ class PolicyFailClosedTests(unittest.TestCase):
             handle.write("{")
         event = {"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": self.ws.root,
                  "tool_input": {"file_path": os.path.join(self.ws.mirror, "X.SemanticModel", "definition", "model.tmdl")}}
-        proc = subprocess.run([sys.executable, "-I", "-S", os.path.join(SKILL, "pbz", "guard.py"), "--agent", "test"],
-                              input=json.dumps(event), text=True, capture_output=True, cwd=self.ws.root)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", os.path.join(SKILL, "pbz", "guard.py"), "--agent", "test"],
+                input=json.dumps(event), text=True, capture_output=True, cwd=self.ws.root, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail("Isolated guard process timed out after 120 seconds")
         self.assertEqual(proc.returncode, 0)
         self._assert_structured_deny(proc.stdout, proc.stderr)
 

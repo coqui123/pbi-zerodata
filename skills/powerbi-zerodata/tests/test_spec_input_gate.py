@@ -530,7 +530,10 @@ class SpecInputGateTests(unittest.TestCase):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=60,
             ).strip()
+        except subprocess.TimeoutExpired:
+            self.fail("PowerShell short-path probe timed out after 60 seconds")
         except (OSError, subprocess.CalledProcessError):
             self.skipTest("Windows short paths are unavailable")
         if not short or "~" not in short:
