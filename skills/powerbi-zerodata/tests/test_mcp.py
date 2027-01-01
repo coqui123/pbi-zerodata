@@ -26,6 +26,7 @@ import io  # noqa: E402
 import signal  # noqa: E402
 import stat  # noqa: E402
 import types  # noqa: E402
+import warnings  # noqa: E402
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -616,6 +617,56 @@ def _run_synthetic_staged_check(staged):
 
 
 class StagedCompileCountTests(unittest.TestCase):
+    def test_r08_9_warning_diagnostics_match_uncached_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "staged"
+            staged.mkdir()
+            names = ("synthetic_warning_a.py", "synthetic_warning_b.py")
+            for name in names:
+                (staged / name).write_text(r'value = "\q"' + "\n", encoding="utf-8")
+            cache = Path(tmp) / "cache"
+            diagnostics = []
+            for override in ("0", str(cache), str(cache)):
+                with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": override}), \
+                        warnings.catch_warnings(record=True) as captured:
+                    warnings.resetwarnings()
+                    warnings.simplefilter("always")
+                    self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+                self.assertCountEqual([warning.filename for warning in captured], names)
+                diagnostics.append(sorted(
+                    (warning.filename, warning.lineno, warning.category.__name__, str(warning.message))
+                    for warning in captured
+                ))
+            self.assertEqual(diagnostics[1:], [diagnostics[0]] * 2)
+            self.assertTrue(cache.is_dir())
+            self.assertFalse(any(path.is_file() for path in cache.rglob("*")))
+            with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": str(cache)}), \
+                    warnings.catch_warnings(record=True) as captured:
+                warnings.resetwarnings()
+                warnings.simplefilter("once")
+                self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+                self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+            self.assertEqual(len(captured), 1)
+            self.assertFalse(any(path.is_file() for path in cache.rglob("*")))
+
+    @unittest.skipIf(os.name == "nt", "Windows resolves the default cache through LOCALAPPDATA")
+    def test_r08_9_unresolvable_home_disables_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp)
+            source = staged / "synthetic_home.py"
+            source.write_text("value = 1\n", encoding="utf-8")
+            with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": "", "XDG_CACHE_HOME": ""}), \
+                    warnings.catch_warnings(), \
+                    patch.object(Path, "home", side_effect=RuntimeError("no home")) as home:
+                warnings.resetwarnings()
+                self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+                home.assert_called_once_with()
+                source.write_text("value = (\n", encoding="utf-8")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaises(SyntaxError):
+                    _run_synthetic_staged_check(staged)
+                self.assertIn(f"compile phase failed: {source.name}", stderr.getvalue())
+
     def test_r08_9_reuses_successes_and_compiles_changed_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp) / "staged"

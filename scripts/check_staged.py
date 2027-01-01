@@ -21,7 +21,8 @@ def _compile_cache():
     # User-writable success markers are trusted. Anyone who can write this
     # cache can suppress compilation for known content hashes.
     override = os.environ.get('PBZ_CHECK_STAGED_CACHE')
-    if override == '0' or any(f[0] == 'error' for f in warnings.filters):
+    # Keep native warning-as-error and process-wide suppression behavior.
+    if override == '0' or any(f[0] in ('error', 'once') for f in warnings.filters):
         return None
     try:
         if override:
@@ -35,12 +36,13 @@ def _compile_cache():
             xdg = os.environ.get('XDG_CACHE_HOME')
             root = (Path(xdg) if xdg else Path.home() / '.cache') / 'pbz' / 'check-staged'
         flags = sys.flags
-        settings = (sys.implementation.name, *sys.version_info[:3], flags.optimize,
+        # Legacy markers can represent compiles that emitted warnings.
+        settings = ('v2', sys.implementation.name, *sys.version_info[:3], flags.optimize,
                     flags.bytes_warning, flags.dev_mode, flags.utf8_mode, sys.get_int_max_str_digits())
         cache = root / '-'.join(map(str, settings))
         cache.mkdir(parents=True, exist_ok=True)
         return cache
-    except OSError:
+    except (OSError, RuntimeError):
         return None
 
 
@@ -56,8 +58,19 @@ def _compile_source(source, filename, cache):
             marker = None
         else:
             return
-    compile(source, filename, 'exec')
-    if marker is not None:
+    if marker is None:
+        compile(source, filename, 'exec')
+        return
+    captured = ()
+    try:
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter('always')
+            compile(source, filename, 'exec')
+    finally:
+        for warning in captured:
+            warnings.warn_explicit(warning.message, warning.category,
+                                   warning.filename, warning.lineno)
+    if not captured:
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(dir=cache, delete=False) as handle:
