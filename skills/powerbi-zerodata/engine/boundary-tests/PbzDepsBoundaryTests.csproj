@@ -17,6 +17,16 @@
     <Compile Include="../Vault.cs" Link="Vault.cs" />
     <Compile Include="../LinkGuard.cs" Link="LinkGuard.cs" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(T305_SEAMS)' == 'true'">
+    <DefineConstants>$(DefineConstants);T305_SEAMS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(T305_SEAMS)' == 'true'">
+    <Compile Include="../PlanScan.cs" Link="PlanScan.cs" />
+    <Compile Include="../Canonicalize.cs" Link="Canonicalize.cs" />
+    <Compile Include="../ReadinessCursor.cs" Link="ReadinessCursor.cs" />
+    <Compile Include="../NameIndex.cs" Link="NameIndex.cs" />
+    <Compile Include="../CompileCache.cs" Link="CompileCache.cs" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="tmdl\**" />
     <None Remove="tmdl\**" />

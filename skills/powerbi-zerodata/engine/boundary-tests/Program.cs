@@ -1,4 +1,7 @@
 using System.Globalization;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using PbzEngine;
 
@@ -487,8 +490,267 @@ var E = Row("Other", "Extra");
     finally { CultureInfo.CurrentCulture = previousCulture; }
 }
 
+long Allocated(Action run)
+{
+    run();
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    run();
+    return GC.GetAllocatedBytesForCurrentThread() - before;
+}
+
+// E07-7: measure a conservative legacy control consisting of just the two
+// materializing scans that Scrub and StripQuoted previously performed.
+{
+    var scrub = new Scrubber(new[] { "O'Brien", "A]B" });
+    string payload = new('x', 50_000);
+    string message = string.Join(" ", Enumerable.Repeat($"\"{payload}\"", 200)
+        .Concat(Enumerable.Range(0, 20).Select(i => i % 2 == 0 ? $"'{payload}'" : $"[{payload}]")));
+    string scrubbed = string.Join(" ", Enumerable.Repeat("«q»", 220))[..299];
+    Check("E07-7 long quoted message parity", scrub.Scrub(message) == scrubbed
+        && Scrubber.StripQuoted(message) == string.Join(" ", Enumerable.Repeat(" q ", 220)));
+    long control = Allocated(() =>
+    {
+        for (int scan = 0; scan < 2; scan++)
+            foreach (var segment in Scrubber.Segments(message))
+                GC.KeepAlive(segment.Text);
+    });
+    long bytes = Allocated(() =>
+    {
+        scrub.Scrub(message);
+        Scrubber.StripQuoted(message);
+    });
+    Check("E07-7 allocation <= 1 MiB", bytes <= 1_048_576, $"bytes={bytes}");
+    Check("E07-7 allocation < 1% of measured materializing scans",
+        bytes * 100 < control, $"bytes={bytes} control={control}");
+
+    const string escaped = "'O''Brien' [A]]B] 'O'Brien' 'X''Y' [X]]Y] \"x\"\"y\" '' [] \"unfinished";
+    Check("E07-7 escaped and unterminated parity",
+        scrub.Scrub(escaped) == "'O''Brien' [A]]B] 'O''Brien' «q» «q» «q» «q» «q» «q»"
+        && Scrubber.StripQuoted(escaped) == string.Join(" ", Enumerable.Repeat(" q ", 9)));
+    const string knownSuffix = "'O''Brien'";
+    foreach (int length in new[] { 299, 300, 301 })
+    {
+        string input = new string('(', length - knownSuffix.Length) + knownSuffix;
+        Check($"E07-7 cap parity at {length}", scrub.Scrub(input) == input[..Math.Min(length, 300)]);
+    }
+}
+
+// E15-7: fixed synthetic key, independent of platform DPAPI.
+{
+    byte[] key = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
+    var constructor = typeof(Vault).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic,
+        binder: null, types: new[] { typeof(byte[]) }, modifiers: null)!;
+    var vault = (Vault)constructor.Invoke(new object[] { key });
+    string Control(string input)
+    {
+        using var hmac = new HMACSHA256(key);
+        return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
+    }
+
+    foreach (string input in new[] { "", "synthetic", "café", "🧪", "\uD800", new string('界', 5000) })
+        Check($"E15-7 lowercase hex parity (UTF-16 length {input.Length})", vault.HmacOf(input) == Control(input));
+
+    string sample = new('x', 64);
+    long control = Allocated(() =>
+    {
+        for (int i = 0; i < 100_000; i++) Control(sample);
+    });
+    long bytes = Allocated(() =>
+    {
+        for (int i = 0; i < 100_000; i++) vault.HmacOf(sample);
+    });
+    Check("E15-7 allocation <= 20 MB and <= 50% of measured control",
+        bytes <= 20_000_000 && bytes * 2 <= control, $"bytes={bytes} control={control}");
+}
+
+// E16-5: reuse the input row so the measurement isolates Collect.
+{
+    var rows = Enumerable.Repeat(Raw(A), DepsCollect.Cap);
+    var (edges, truncated) = DepsCollect.Collect(rows, DepsCollect.Cap, Identity, Identity);
+    Check("E16-5 duplicate flood parity", !truncated && EdgesEqual(edges, A));
+    long bytes = Allocated(() => DepsCollect.Collect(rows, DepsCollect.Cap, Identity, Identity));
+    Check("E16-5 duplicate flood allocation <= 1 MB", bytes <= 1_000_000, $"bytes={bytes}");
+
+    var calls = new List<(string Mapper, object? Value)>();
+    string MapName(object? value) { calls.Add(("name", value)); return Identity(value); }
+    string MapType(object? value) { calls.Add(("type", value)); return Identity(value); }
+    DepsCollect.Collect(Rows(A, A, B), 2, MapName, MapType);
+    var expected = A.Select((value, i) => (i is 0 or 3 ? "type" : "name", (object?)value));
+    Check("E16-5 mapper order includes duplicates and excludes overflow",
+        calls.SequenceEqual(expected.Concat(expected)));
+}
+
+#if T305_SEAMS
+// E06-10: 20,000 newline-delimited lines, three tokens per line.
+{
+    var lines = Enumerable.Range(0, 20_000).Select(i =>
+        $"CallbackDataID Spool_Iterator CrossApply #Records = {(i % 100 == 0 ? 10000 : 999)} {new string('x', 45)}");
+    string plan = string.Join("\n", lines);
+    (int, int, int, int) Scan() => (PlanScan.CountToken(plan, "CallbackDataID"),
+        PlanScan.CountToken(plan, "Spool_Iterator"), PlanScan.CountToken(plan, "CrossApply"),
+        PlanScan.LargeSpools(plan));
+    Check("E06-10 large plan count parity", Scan() == (20_000, 20_000, 20_000, 200));
+    long bytes = Allocated(() => Scan());
+    Check("E06-10 plan allocation <= 128 KiB", bytes <= 131_072, $"bytes={bytes}");
+
+    Check("E06-10 literal case-insensitive nonoverlapping tokens",
+        PlanScan.CountToken("aAaAa A.A a.a AxA", "aa") == 2
+        && PlanScan.CountToken("aAaAa A.A a.a AxA", "a.a") == 2);
+    const string records = "spool #Records = 999\r\nSpool #records=1000\r\n"
+        + "SPOOL #Records=9999\nspool #Records=10000\nspool #Records=9223372036854775808\n"
+        + "spool #Records=١٠٠٠\nspool #Records=1000 #Records=10000\nother #Records=10000";
+    Check("E06-10 spool line endings, overflow, digits, thresholds and repeated counts",
+        PlanScan.LargeSpools(records) == 4 && PlanScan.LargeSpools(records + "\n") == 4
+        && PlanScan.LargeSpools("Spool #Records=1000\rSpool #Records=10000") == 1
+        && PlanScan.LargeSpools("spool #Records=10000") == 1);
+}
+
+// E10-6: measure the complete helper, including filtering and key conversion.
+{
+    List<JsonNode?> Control(JsonArray array)
+    {
+        var values = array.Where(n => n is not JsonObject o || o["type"]?.ToString() != "rowNumber").ToList();
+        if (values.All(n => n is JsonObject o && o["name"] != null))
+            values = values.OrderBy(n => n!["name"]!.ToString(), StringComparer.Ordinal).ToList();
+        return values;
+    }
+
+    var array = new JsonArray();
+    for (int i = 9999; i >= 0; i--)
+        array.Add(new JsonObject { ["name"] = $"N{i:D4}", ["type"] = "string" });
+    long control = Allocated(() => Control(array));
+    long bytes = Allocated(() => Canonicalize.Values(array));
+    Check("E10-6 single materialization saves >= 64 KiB",
+        control - bytes >= 65_536, $"bytes={bytes} control={control}");
+    foreach (string json in new[]
+    {
+        """[{"name":"z","value":[2,1]},{"name":"a","value":1},{"name":"a","value":2},{"type":"rowNumber","name":"0"}]""",
+        """[{"name":"z"},null,{"type":"rowNumber"},{"name":"a"},{}]""",
+        "[]"
+    })
+    {
+        var fixture = JsonNode.Parse(json)!.AsArray();
+        Check("E10-6 canonical order, stability and payload parity",
+            Canonicalize.Values(fixture).SequenceEqual(Control(fixture)));
+    }
+}
+
+// E11-6: Poll consumes only the snapshot tail provided for its generation.
+{
+    var cursor = new ReadinessCursor<int>();
+    var hits = new List<int>();
+    int control = 0, calls = 0;
+    bool Miss(int _) { calls++; return false; }
+    for (int batch = 0; batch < 20; batch++)
+    {
+        hits.AddRange(Enumerable.Range(batch * 50, 50));
+        hits.Any(_ => { control++; return false; });
+        cursor.Poll(0, hits.GetRange(cursor.GetOffset(0), hits.Count - cursor.GetOffset(0)), Miss);
+    }
+    Check("E11-6 predicate count including final poll", calls == 1_000 && control == 10_500,
+        $"calls={calls} control={control}");
+    hits.Add(1000);
+    Check("E11-6 settle hit stays untested", calls == 1000 && cursor.GetOffset(0) == 1000);
+
+    foreach (int length in new[] { 1, 2, 3 })
+    {
+        cursor = new ReadinessCursor<int>();
+        cursor.Poll(0, new[] { 10, 11 }, Miss);
+        int resetOffset = cursor.GetOffset(1);
+        var seen = new List<int>();
+        bool match = cursor.Poll(1, Enumerable.Range(0, length).Skip(resetOffset).ToArray(),
+            hit => { seen.Add(hit); return hit == 0; });
+        Check($"E11-6 generation reset and short-circuit (length {length})",
+            resetOffset == 0 && match && seen.SequenceEqual(new[] { 0 }));
+    }
+    int generation = 2;
+    int snapshotGeneration = generation;
+    bool staleMatch = cursor.Poll(snapshotGeneration, new[] { 9 }, _ => { generation++; return true; });
+    Check("E11-6 generation changes during predicate evaluation",
+        staleMatch && snapshotGeneration != generation && cursor.GetOffset(generation) == 0
+        && cursor.Poll(generation, new[] { 10 }, hit => hit == 10));
+}
+
+// E04-8: dual name indexes preserve list lookup semantics with no steady-state selectors.
+{
+    int selectors = 0;
+    string? Name(T305Named entry) { selectors++; return entry.Name; }
+    var tables = Enumerable.Range(0, 5000).Select(i => new T305Named($"T{i}")).ToList();
+    var columns = tables.Select(_ => Enumerable.Range(0, 20).Select(i => new T305Named($"C{i}")).ToList()).ToList();
+    var tableIndex = new NameIndex<T305Named>(tables, Name);
+    var columnIndexes = columns.Select(items => new NameIndex<T305Named>(items, Name)).ToList();
+    Check("E04-8 build selects each of 105000 entities once", selectors == 105_000);
+    selectors = 0;
+    bool matches = true;
+    for (int i = 0; i < 5000; i++)
+    {
+        matches &= tableIndex.Find("t4999") == tables[^1];
+        matches &= columnIndexes[^1].Find("c19") == columns[^1][^1];
+    }
+    Check("E04-8 steady-state indexed lookup parity and zero selectors", matches && selectors == 0);
+
+    var duplicates = new List<T305Named> { new("XX", true), new("xx"), new("XX") };
+    var index = new NameIndex<T305Named>(duplicates, Name);
+    Check("E04-8 first exact match wins, private names remain findable, misses stay absent",
+        ReferenceEquals(index.Find("XX"), duplicates[0]) && ReferenceEquals(index.Find("xx"), duplicates[1])
+        && ReferenceEquals(index.Find("xX"), duplicates[0])
+        && index.Find("missing") == null && index.Find(null) == null
+        && index.Find("XX")?.Private == true);
+    duplicates.Add(new T305Named(null, true));
+    Check("E04-8 count mismatch fallback finds appended null", index.Find(null) == duplicates[^1]);
+    duplicates.Add(new T305Named("new", true));
+    bool foundNew = ReferenceEquals(index.Find("NEW"), duplicates[^1]);
+    selectors = 0;
+    Check("E04-8 count mismatch stays on linear fallback",
+        foundNew && ReferenceEquals(index.Find("NEW"), duplicates[^1]) && selectors > 0);
+    var nullIndex = new NameIndex<T305Named>(duplicates, Name);
+    Check("E04-8 stored null and mixed case preserve fallback parity", nullIndex.Find(null) == duplicates[^2]
+        && ReferenceEquals(nullIndex.Find("xx"), duplicates[1]));
+}
+
+// E12-6: bind only uncached queries, record success only, clear on timeout.
+{
+    var cache = new CompileCache();
+    int binds = 0;
+    bool Attempt(string query, string outcome)
+    {
+        try
+        {
+            cache.Bind(query, () =>
+            {
+                binds++;
+                if (outcome == "timeout") throw new TimeoutException();
+                if (outcome == "failure") throw new InvalidOperationException();
+            });
+            return true;
+        }
+        catch (TimeoutException) { cache.Clear(); return false; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    bool parity = true;
+    for (int i = 0; i < 90; i++) parity &= Attempt($"Q{i % 10}", "success");
+    for (int i = 0; i < 5; i++) parity &= !Attempt("bad", "failure");
+    Check("E12-6 95 items require 15 binds and preserve ordinary statuses", parity && binds == 15,
+        $"binds={binds}");
+
+    cache = new CompileCache();
+    binds = 0;
+    Check("E12-6 failed query retries and duplicate success suppresses later failure",
+        !Attempt("query", "failure") && Attempt("query", "success") && Attempt("query", "failure")
+        && binds == 2);
+    Check("E12-6 case variants miss and unrelated timeout clears all successes",
+        Attempt("QUERY", "success") && !Attempt("other", "timeout")
+        && Attempt("query", "success") && Attempt("QUERY", "success") && binds == 6);
+}
+#endif
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
+
+#if T305_SEAMS
+sealed record T305Named(string? Name, bool Private = false);
+#endif
 
 // Counting iterator: Pulls records how many rows were successfully yielded.
 sealed class Counting : IEnumerable<object?[]>

@@ -1212,6 +1212,104 @@ sealed class StubVault
         _expect_sources_unchanged(f"word index flags build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_engine_minor_t305() -> None:
+    """Pin the production paths exercised by the synthetic boundary witnesses."""
+    def source(name: str) -> str:
+        path = S / "engine" / f"{name}.cs"
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    memory = source("Memory")
+    storage = memory.partition("static Storage ReadStorage(")[2].partition("\n    }")[0]
+    expect("E03-9 pin: bounded per-run storage resolution cache shared with encodings",
+           "cache" in storage.lower()
+           and re.search(r"Dictionary<\(string\s+dimension,\s*string\s+tableId,\s*"
+                         r"string\s+columnId,\s*\w+\s+mode\)", memory, re.I)
+           and re.search(r"\.Count\s*<\s*(?:262_?144|MaxStorageResolutions)\b", memory)
+           and re.search(r"ApplyEncodings\([^;]*cache", memory, re.I)
+           and re.search(r"262_?144", memory), {})
+
+    connect = source("Connect")
+    load = connect.partition("Meta LoadMeta()")[2].partition("return meta;")[0]
+    lookup = connect.partition("public TableMeta? FindTable(")[2].partition("return FindColumn(parsed.")[0]
+    names = source("NameIndex")
+    expect("E04-8 pin: LoadMeta publishes first-wins exact and ignore-case indexes",
+           re.search(r"meta\.BuildIndex\(\);\s*$", load)
+           and "FirstOrDefault(" not in lookup
+           and all(token in names for token in
+                   ("StringComparer.Ordinal", "StringComparer.OrdinalIgnoreCase", "TryAdd(", "TryGetValue(")), {})
+
+    perf = source("Perf")
+    plan = source("PlanScan")
+    spools = plan.partition("int LargeSpools(")[2]
+    expect("E06-10 pin: Perf delegates to regex-count and span spool scanning",
+           "PlanScan.CountToken(" in perf and "PlanScan.LargeSpools(" in perf
+           and "Regex.Count(" in plan and "EnumerateMatches(" in spools
+           and "AsSpan(" in spools and ".Split(" not in spools, {})
+
+    scrub = source("Scrub")
+    paths = [scrub.partition(signature)[2].partition("\n    }")[0]
+             for signature in ("public string Scrub(", "public static string StripQuoted(")]
+    expect("E07-7 pin: scrub paths bypass segment string materialization",
+           all(path and " in Segments(" not in path for path in paths)
+           and "GetAlternateLookup<ReadOnlySpan<char>>(" in scrub
+           and "IEnumerable<Seg> Segments(" in scrub, {})
+
+    provenance = source("Provenance")
+    canonical = source("Canonicalize")
+    expect("E10-6 pin: both canonical array paths share one materialization",
+           provenance.count("Canonicalize.Values(") == 2 and "OrderBy(" in canonical
+           and canonical.count(".ToList(") == 1
+           and not re.search(r"\.Where\([^;]*?\)\s*\.ToList\(", provenance), {})
+
+    collect = source("Trace").partition("public List<Hit> Collect(")[2].partition("public void Dispose")[0]
+    cursor = source("ReadinessCursor")
+    expect("E11-6 pin: readiness evaluates a generation-checked slice outside the lock",
+           "ReadinessCursor<" in collect and ".Poll(" in collect and "_hits.Any(ready)" not in collect
+           and re.search(r"lock \(_gate\)\s*\{[^{}]*_generation[^{}]*\}[^{}]*\.Poll\(", collect)
+           and re.search(r"\.Poll\([^;]*;\s*lock \(_gate\)[^;]*_generation", collect)
+           and "generation" in cursor and "offset" in cursor.lower()
+           and "Thread.Sleep(40)" in collect
+           and "Thread.Sleep(ready == null ? Math.Min(waitMs, 250) : 80)" in collect, {})
+
+    compile_run = source("Compiles").partition("public static JsonObject Run(")[2]
+    cache = source("CompileCache")
+    expect("E12-6 pin: cache exact successful queries after per-item guard and probe selection",
+           "new CompileCache(" in compile_run
+           and re.search(r"Dax\.Guard\([^;]+;\s*probeName = PickProbeName\([^;]+;"
+                         r"\s*query = Query\([^;]+;\s*\w+\.Bind\(query,\s*\(\) => conn\.Rows\(",
+                         compile_run)
+           and re.search(r"cls == ErrorClass.TIMEOUT[^}]*\.Clear\(", compile_run)
+           and "HashSet<string>" in cache and "StringComparer.Ordinal" in cache
+           and re.search(r"\.Contains\([^;]+;[^;]*\bbind\(\);[^;]*\.Add\(", cache), {})
+
+    refresh = source("Refresh")
+    candidates = refresh.partition("foreach (var n in names)")[2].partition("\n                }")[0]
+    expect("E13-8 pin: ordered unique refresh tables feed candidates without new lookups",
+           "HashSet<string>(StringComparer.Ordinal)" in refresh
+           and "List<TableMeta>" in refresh and "names.Contains(" not in refresh
+           and "FindTable(" not in candidates
+           and refresh.count("FindTable(") == 1, {})
+
+    hmac = source("Vault").partition("public string HmacOf(")[2].partition("\n    }")[0]
+    expect("E15-7 pin: use one-shot HMAC and write lowercase hex directly",
+           all(token in hmac for token in
+               ("HMACSHA256.HashData(", "stackalloc", "ArrayPool", "TryToHexStringLower("))
+           and "new HMACSHA256(" not in hmac, {})
+
+    deps = source("DepsCollect").partition("public static (JsonArray Edges, bool Truncated) Collect(")[2]
+    mappers = re.findall(r"\b(type|name)\(r\[(\d)\]\)", deps)
+    expect("E16-5 pin: map the six cells directly in order without a per-row array",
+           mappers == [("type", "0"), ("name", "1"), ("name", "2"),
+                       ("type", "3"), ("name", "4"), ("name", "5")]
+           and not re.search(r"new\s*(?:string)?\s*\[", deps)
+           and "seen.Add((" in deps, {})
+
+    probe = source("Probe").partition("List<ColumnMeta> cols;")[2].partition("ColumnStats.Compute(")[0]
+    expect("E17-5 pin: deduplicate resolved column references beside the ordered list",
+           "HashSet<ColumnMeta>" in probe and "cols.Contains(" not in probe
+           and re.search(r"if\s*\(\w+\.Add\(c\)\)\s*cols\.Add\(c\)", probe), {})
+
+
 def test_engine_minor_t315(tmp: Path) -> None:
     """Check engine changes and measured-only controls with synthetic, offline inputs."""
     def source(name: str) -> str:
@@ -6089,6 +6187,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_emit_terminal(tmp)
     test_compiles_probe(tmp)
     test_engine_minor_t315(tmp)
+    test_engine_minor_t305()
     test_scrub_truncation_unicode(tmp)
     test_scrub_engine_names(tmp)
     test_scrub_approved_names(tmp)
