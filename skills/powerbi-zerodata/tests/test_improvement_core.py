@@ -468,6 +468,22 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
         self.assertEqual(self.state_snapshot(), before)
 
+    def test_recovery_preserves_unrecorded_matching_artifact(self):
+        before = self.state_snapshot()
+        _, project_file, _, _ = self._apply_recovery_targets()
+        artifact = project_file.with_name(
+            project_file.name + '.pbz-restore-' + 'a' * 32)
+        artifact.write_bytes(b'{"old":true}')
+
+        result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(artifact.read_bytes(), b'{"old":true}')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        artifact.unlink()
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+
     def test_restore_quarantine_never_overwrites(self):
         quarantine = self.root / 'quarantine'
         target = self.root / 'target'

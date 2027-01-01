@@ -1097,6 +1097,11 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
             trust = ws.root if entry.get("scope") == "workspace" else ws.private
             _must_stay(target, trust)
             quarantine = target + ".pbz-restore-" + uuid.uuid4().hex
+            recorded = entry.get("quarantines")
+            if not isinstance(recorded, list):
+                recorded = entry["quarantines"] = []
+            recorded.append(os.path.basename(quarantine))
+            _journal_save(directory, journal)
             restored = False
             try:
                 os.rename(target, quarantine)
@@ -1158,6 +1163,14 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                 journal["state"] = "RECOVERY_REQUIRED"
                 _journal_save(directory, journal)
                 return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
+        owned_names = set()
+        recorded = entry.get("quarantines")
+        if isinstance(recorded, list):
+            prefix = os.path.basename(target) + ".pbz-restore-"
+            for name in recorded:
+                if isinstance(name, str) and name.startswith(prefix) and len(name) == len(prefix) + 32 \
+                        and all(char in "0123456789abcdef" for char in name[len(prefix):]):
+                    owned_names.add(name)
         unowned = False
         for artifact in glob.glob(glob.escape(target) + ".pbz-restore-*"):
             try:
@@ -1170,7 +1183,7 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
             digest = file_sha(artifact)
             if digest is None:
                 continue
-            if digest in (entry["before"], entry["after"]):
+            if os.path.basename(artifact) in owned_names and digest in (entry["before"], entry["after"]):
                 os.unlink(artifact)
             else:
                 unowned = True
