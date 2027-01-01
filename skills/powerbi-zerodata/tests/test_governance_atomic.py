@@ -206,6 +206,86 @@ class GovernanceAtomicTests(unittest.TestCase):
         self.assertEqual(list(Path(mdef).rglob("*.pbz-tmp")), [])
 
 
+    def test_governance_rollback_fault_matrix(self):
+        cases = (
+            ("culture add", "first"),
+            ("culture add", "later"),
+            ("culture move", "first"),
+            ("culture move", "later"),
+            ("culture remove", "after delete"),
+            ("perspective add", "first"),
+            ("perspective add", "later"),
+        )
+        for operation, stage in cases:
+            with self.subTest(operation=operation, stage=stage):
+                ws, project, definition = self._project()
+                root = Path(definition)
+                model = root / "model.tmdl"
+                culture = root / "cultures" / "fr-FR.tmdl"
+                deleted = None
+                if operation == "culture add":
+                    action = lambda: governance.culture_add(ws, project, "fr-FR")
+                    destinations = {culture, model}
+                elif operation == "culture remove":
+                    governance.culture_add(ws, project, "fr-FR")
+                    action = lambda: governance.culture_remove(ws, project, "fr-FR")
+                    destinations = {model}
+                    deleted = culture
+                elif operation == "culture move":
+                    english = culture.with_name("en-US.tmdl")
+                    _write(english, CULTURE)
+                    _write(culture, CULTURE.replace("en-US", "fr-FR"))
+                    destinations = {english, culture}
+                    action = lambda: governance.culture_edits_move(definition, "Src", "Dst", "Amount")
+                else:
+                    pristine = _bytes(ws.mirror)
+                    control = governance.perspective_add(ws, project, "Control")
+                    document = root / "perspectives" / "Control.tmdl"
+                    self.assertEqual(control["action"], "added")
+                    self.assertEqual(document.read_text(encoding="utf-8").strip(), "perspective Control")
+                    self.assertIn("ref perspective Control", model.read_text(encoding="utf-8").splitlines())
+                    changed = {rel for rel, data in _bytes(ws.mirror).items() if pristine.get(rel) != data}
+                    self.assertEqual(changed, {os.path.relpath(path, ws.mirror) for path in (document, model)})
+                    action = lambda: governance.perspective_add(ws, project, "Candidate")
+                    destinations = {root / "perspectives" / "Candidate.tmdl", model}
+
+                before = _bytes(ws.mirror)
+                real = os.replace
+                landed, restored, failed = [], [], []
+
+                def interrupt(source, destination):
+                    path = Path(destination)
+                    if path in destinations and not failed:
+                        if stage != "later" or landed:
+                            if deleted is not None:
+                                self.assertFalse(deleted.exists(), "culture deletion did not land")
+                            self.assertEqual(path.read_bytes() if path.exists() else None,
+                                             before.get(os.path.relpath(path, ws.mirror)))
+                            failed.append(path)
+                            raise OSError("injected governance replacement failure")
+                        real(source, destination)
+                        self.assertNotEqual(path.read_bytes(), before.get(os.path.relpath(path, ws.mirror)))
+                        landed.append(path)
+                        return
+                    real(source, destination)
+                    if failed and (path in landed or path == deleted):
+                        restored.append(path)
+
+                with patch("os.replace", interrupt), self.assertRaises(PbzError) as caught:
+                    action()
+                self.assertEqual(caught.exception.code, "FAILED")
+                self.assertEqual(len(failed), 1)
+                self.assertEqual(len(landed), int(stage == "later"))
+                self.assertTrue(set(landed).isdisjoint(failed))
+                if deleted is not None:
+                    self.assertIn(deleted, restored)
+                    self.assertIn("ref cultureInfo 'fr-FR'", model.read_text(encoding="utf-8"))
+                elif operation == "culture move" and stage == "later":
+                    self.assertEqual(restored, landed)
+                self.assertEqual(_bytes(ws.mirror), before)
+                self.assertEqual(list(root.rglob("*.pbz-tmp")), [])
+
+
 def _extract_role_state(path):
     path = Path(path)
     text = path.read_bytes().decode("utf-8")
