@@ -12623,8 +12623,9 @@ class CiRegistrationTests(unittest.TestCase):
             for case in suite:
                 if isinstance(case, unittest.TestSuite):
                     yield from identities(case)
-                elif not case.id().rsplit('.', 1)[-1].startswith('test_a_evidence_6_'):
+                elif not case.id().rsplit('.', 1)[-1].startswith('test_a_evidence_6_') and '.T310' not in case.id():
                     # The package adds A-evidence-6 cases outside the original inventory.
+                    # PKG-T3-10 witness cases are likewise outside it.
                     yield case.id()
 
         evidence_ids, *other_ids = [
