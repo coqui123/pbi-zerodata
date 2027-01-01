@@ -500,6 +500,63 @@ class MirrorTransactionTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(created))
         self.assertFalse(os.path.lexists(newdir))
 
+    def test_external_mkdir_winner_preserved_on_rollback(self):
+        ws, project, root = self._transaction_fixture()
+        newdir = os.path.join(root, "newdir")
+        created = os.path.join(newdir, "sub", "file.txt")
+        real_mkdir = os.mkdir
+
+        def race(path, *args, **kwargs):
+            real_mkdir(path, *args, **kwargs)
+            if path == newdir:
+                raise FileExistsError(path)
+
+        def fn():
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            self.assertTrue(os.path.isfile(created))
+            raise _Cut("stop")
+
+        with patch.object(mirror_txn.os, "mkdir", race), self.assertRaises(_Cut):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertEqual(os.listdir(newdir), [])
+
+    def test_disclosed_mkdir_to_identity_capture_window_removes_replacement(self):
+        ws, project, root = self._transaction_fixture()
+        newdir = os.path.join(root, "newdir")
+        created = os.path.join(newdir, "file.txt")
+        real_mkdir = os.mkdir
+
+        def race(path, *args, **kwargs):
+            real_mkdir(path, *args, **kwargs)
+            if path == newdir:
+                # The disclosed residual window allows capture of a replacement identity.
+                os.rmdir(path)
+                real_mkdir(path, *args, **kwargs)
+
+        def fn():
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            raise _Cut("stop")
+
+        with patch.object(mirror_txn.os, "mkdir", race), self.assertRaises(_Cut):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertFalse(os.path.lexists(newdir))
+
+    def test_write_after_delete_enlists_missing_directory(self):
+        ws, project, root = self._transaction_fixture()
+        newdir = os.path.join(root, "newdir")
+        created = os.path.join(newdir, "file.txt")
+
+        def fn():
+            commit_bytes([("delete", created)], root=root)
+            self.assertFalse(os.path.lexists(newdir))
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            self.assertTrue(os.path.isfile(created))
+            raise _Cut("stop")
+
+        with self.assertRaises(_Cut):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertFalse(os.path.lexists(newdir))
+
     def test_created_sibling_subtrees_removed_on_rollback(self):
         ws, project, root = self._transaction_fixture()
         parent = os.path.join(root, "a")
@@ -545,6 +602,35 @@ class MirrorTransactionTests(unittest.TestCase):
         with patch.object(mirror.desktop, "find_instance", return_value=None):
             self.assertEqual(mirror.recover(ws, project)["result"], "RECOVERED")
         self.assertFalse(os.path.lexists(newdir))
+
+    def test_recovery_preserves_directory_replaced_before_cleanup(self):
+        ws, project, root = self._transaction_fixture()
+        newdir = os.path.join(root, "newdir")
+        created = os.path.join(newdir, "file.txt")
+        real_rmdir = os.rmdir
+
+        def fail_cleanup(path, *args, **kwargs):
+            if path == newdir:
+                raise PermissionError("synthetic cleanup fault")
+            return real_rmdir(path, *args, **kwargs)
+
+        def fn():
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            raise _Cut("stop")
+
+        with patch.object(mirror_txn.os, "rmdir", fail_cleanup):
+            with self.assertRaises(PbzError) as caught:
+                mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertTrue(mirror.pending_recovery(ws, project))
+        self.assertEqual(os.listdir(newdir), [])
+        os.rename(newdir, os.path.join(root, "original"))
+        os.mkdir(newdir)
+
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            self.assertEqual(mirror.recover(ws, project)["result"], "RECOVERED")
+        self.assertEqual(os.listdir(newdir), [])
+        self.assertFalse(mirror.pending_recovery(ws, project))
 
     def test_deleted_file_restored_and_reraises(self):
         ws, project, root = self._transaction_fixture()

@@ -59,6 +59,11 @@ def _lookup_entry(journal, rel):
     return entry, index
 
 
+def _real_directory(info):
+    return (stat.S_ISDIR(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
 def enlist(path, before, after):
     """Record first-touch before-image and next expected version before the writer applies it."""
     active = _active.get()
@@ -75,19 +80,43 @@ def enlist(path, before, after):
         raise PbzError("RECOVERY_REQUIRED", rel)
     entry, index = _lookup_entry(journal, rel)
     if entry is None:
-        parts = rel.split("/")
-        ancestors = ["/".join(parts[:end]) for end in range(1, len(parts))]
-        created_dirs = [ancestor for ancestor in ancestors
-                        if not os.path.lexists(os.path.join(ws.mirror, ancestor))]
-        entry = {"scope": "mirror", "created_dirs": created_dirs, "path": rel, "before": _hash(before),
+        entry = {"scope": "mirror", "created_dirs": [], "path": rel, "before": _hash(before),
                  "data": None if before is None else base64.b64encode(before).decode("ascii"),
                  "after": _hash(before), "applied": _hash(before)}
         journal["entries"].append(entry)
         index[str(rel)] = entry
     if entry["after"] != _hash(before):
         raise PbzError("RECOVERY_REQUIRED", rel)
+    ancestors = []
+    if after is not None:
+        parts = rel.split("/")
+        ancestors = ["/".join(parts[:end]) for end in range(1, len(parts))]
+        entry.setdefault("created_dirs", []).extend(
+            ancestor for ancestor in ancestors
+            if ancestor not in entry["created_dirs"]
+            and not os.path.lexists(os.path.join(ws.mirror, ancestor))
+        )
     entry["after"] = _hash(after)
     _save(directory, journal)
+
+    for ancestor in ancestors:
+        if ancestor in entry.get("created_dir_ids", {}):
+            continue
+        ancestor_path = os.path.join(ws.mirror, ancestor)
+        _contained(ancestor_path, ws.mirror)
+        try:
+            os.mkdir(ancestor_path)
+        except FileExistsError:
+            continue
+        if ancestor not in entry.setdefault("created_dirs", []):
+            entry["created_dirs"].append(ancestor)
+        try:
+            info = os.lstat(ancestor_path)
+        except FileNotFoundError:
+            continue
+        if _real_directory(info) and info.st_ino:
+            entry.setdefault("created_dir_ids", {})[ancestor] = [info.st_dev, info.st_ino]
+            _save(directory, journal)
 
 
 def mark_intended(path, after):
@@ -599,11 +628,18 @@ def _reconcile_retained(ws, project, directory, journal):
 
 
 def _cleanup_created_dirs(ws, entries):
-    directories = set()
+    directories = {}
     for entry in entries:
         created = entry.get("created_dirs")
-        if isinstance(created, list) and all(isinstance(rel, str) for rel in created):
-            directories.update(created)
+        identities = entry.get("created_dir_ids")
+        if not isinstance(created, list) or not all(isinstance(rel, str) for rel in created):
+            continue
+        for rel in created:
+            identity = identities.get(rel) if isinstance(identities, dict) else None
+            recorded = directories.setdefault(rel, set())
+            if (isinstance(identity, list) and len(identity) == 2
+                    and all(type(value) is int for value in identity) and identity[1]):
+                recorded.add(tuple(identity))
 
     cleaned = True
     for rel in sorted(directories, key=lambda rel: (len(rel.split("/")), rel), reverse=True):
@@ -612,9 +648,12 @@ def _cleanup_created_dirs(ws, entries):
             if os.path.relpath(path, ws.mirror) == ".":
                 cleaned = False
                 continue
+            if len(directories[rel]) != 1:
+                continue
             _contained(path, ws.mirror)
             info = os.lstat(path)
-            if not stat.S_ISDIR(info.st_mode) or _reparse_link(path) or os.listdir(path):
+            if ((info.st_dev, info.st_ino) not in directories[rel]
+                    or not _real_directory(info) or _reparse_link(path) or os.listdir(path)):
                 continue
             try:
                 os.rmdir(path)
