@@ -745,17 +745,36 @@ class RecoveryHonestyTests(unittest.TestCase):
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), before)
 
+    # PKG-T4-01 GREEN T10-11
     def test_pending_recovery_blocks_every_pull(self):
-        self._journal({"version": 1, "state": "APPLYING", "entries": []})
-        before = file_map(self.ws.mirror)
-        before_root = file_map(self.ws.root)
-        before_private = file_map(self.ws.private)
-        for kwargs in ({}, {"force": True}, {"rebase": True}):
-            out = mirror.pull(self.ws, self.project, **kwargs)
-            self.assertEqual(out["result"], "RECOVERY_REQUIRED")
-            self.assertEqual(file_map(self.ws.mirror), before)
-            self.assertEqual(file_map(self.ws.root), before_root)
-            self.assertEqual(file_map(self.ws.private), before_private)
+        states = ("APPLYING", "PREPARING", "PREPARED", "RECOVERY_REQUIRED",
+                  "ROLLED_BACK", "INVALID", "UNREADABLE")
+        for state in states:
+            with self.subTest(state=state):
+                directory = os.path.join(mirror._transaction_dir(self.ws, self.project), "tx1")
+                if state == "UNREADABLE":
+                    self._journal_raw(b'{"version": 1, "state":')
+                else:
+                    journal = {"version": 1, "state": state, "entries": []}
+                    if state == "ROLLED_BACK":
+                        journal["kind"] = "mirror_edit"
+                    self._journal(journal)
+                try:
+                    pending = [{"id": "tx1", "state": state}]
+                    self.assertEqual(mirror.pending_recovery(self.ws, self.project), pending)
+                    before = file_map(self.ws.mirror)
+                    before_root = file_map(self.ws.root)
+                    before_private = file_map(self.ws.private)
+                    for kwargs in ({}, {"force": True}, {"rebase": True}):
+                        with self.subTest(pull=kwargs):
+                            out = mirror.pull(self.ws, self.project, **kwargs)
+                            self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                            self.assertEqual(out["transactions"], pending)
+                            self.assertEqual(file_map(self.ws.mirror), before)
+                            self.assertEqual(file_map(self.ws.root), before_root)
+                            self.assertEqual(file_map(self.ws.private), before_private)
+                finally:
+                    shutil.rmtree(directory)
 
     def _assert_private_evidence_preserved(self, before_private):
         # A refused operation leaves the private recovery evidence untouched:
