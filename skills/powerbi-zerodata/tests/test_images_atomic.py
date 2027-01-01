@@ -325,6 +325,36 @@ class ImageAtomicTests(unittest.TestCase):
         report = Path(images._report_json(project.mirror_report))
         self.assertEqual(set(images.registered(report.read_text(encoding="utf-8"))), {item})
 
+    def test_remove_failure_restores_registration_and_pending_image(self):
+        from pbz import mirror_txn
+
+        ws, project, png = self._project(visual='{"name": "v1"}')
+        pending = Path(images._pending_dir(ws, project))
+        orphan = pending / "orphan.png"
+        _write(orphan, b"ORPHAN-BYTES")
+        item = images.add(ws, project, png)["item"]
+        staged = pending / item
+        report = Path(images._report_json(project.mirror_report))
+        self.assertIn(item, images.registered(report.read_text(encoding="utf-8")))
+        self.assertEqual(staged.read_bytes(), PNG)
+        before = self._maps(ws, project)
+        at_fault = []
+        real = mirror_txn.mark_applied
+
+        def interrupt(path, after):
+            if Path(path) == staged and after is None and not at_fault:
+                at_fault.append((staged.exists(), images.registered(report.read_text(encoding="utf-8")),
+                                 orphan.read_bytes()))
+                raise OSError("injected failure after pending deletion")
+            return real(path, after)
+
+        with patch.object(mirror_txn, "mark_applied", interrupt), self.assertRaises(PbzError) as caught:
+            images.remove(ws, project, item)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(at_fault, [(False, {}, b"ORPHAN-BYTES")])
+        self.assertEqual(self._maps(ws, project), before)
+        self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
+
     def test_image_add_remove_preserves_pending_orphan(self):
         ws, project, png = self._project(report='{"settings": {"useStylableVisualContainerHeader": true}}',
                                          visual='{"name": "v1"}')

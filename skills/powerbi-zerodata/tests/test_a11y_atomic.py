@@ -266,6 +266,37 @@ class A11yAtomicTests(unittest.TestCase):
             self.assertEqual(json.loads(after.pop(key)), expected)
         self.assertEqual(after, before)
 
+    def test_phone_layout_creation_and_update_roll_back(self):
+        old = '{"position": {"x": 5, "y": 7, "width": 40, "height": 45}}'
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                ws, project = self._project(mobile={"v_ok": old, "v_next": old} if existing else None)
+                visuals = Path(project.mirror_report, "definition", "pages", "p1", "visuals")
+                targets = {visuals / vid / "mobile.json" for vid in ("v_ok", "v_next")}
+                before = _bytes(ws.mirror)
+                landed = set()
+                at_fault = []
+                real = common.write_text
+
+                def interrupt(path, *args, **kwargs):
+                    path = Path(path)
+                    if path in targets and path not in landed and landed and not at_fault:
+                        at_fault.append(path)
+                        raise OSError("injected later phone layout write")
+                    real(str(path), *args, **kwargs)
+                    if path in targets:
+                        prior = before.get(os.path.relpath(path, ws.mirror))
+                        self.assertNotEqual(path.read_bytes(), prior)
+                        landed.add(path)
+
+                with patch.object(common, "write_text", interrupt), self.assertRaises(PbzError) as caught:
+                    a11y.mobile(ws, project, "Page", "all")
+                self.assertEqual(caught.exception.code, "FAILED")
+                self.assertEqual(len(landed), 1)
+                self.assertEqual(at_fault, list(targets - landed))
+                self.assertEqual(_bytes(ws.mirror), before)
+                self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
     def test_mobile_write_persists_phone_position(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
