@@ -424,6 +424,23 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(mirror.pending_recovery(self.ws, self.project))
         self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'NOTHING_TO_RECOVER')
 
+    def test_recovery_external_conflict_preserved_then_resolved(self):
+        before = self.state_snapshot()
+        _, project_file, base_file, new = self._apply_recovery_targets()
+        external = b'{"external":true}'
+        project_file.write_bytes(external)
+
+        result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(project_file.read_bytes(), external)
+        self.assertEqual(base_file.read_bytes(), new)
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        project_file.write_bytes(new)
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertFalse(mirror.pending_recovery(self.ws, self.project))
 
     def test_recovery_install_race_preserves_external_and_quarantine(self):
         before = self.state_snapshot()
