@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import os
 import sys
 import tempfile
@@ -15,7 +16,7 @@ sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
 from _junction import make_junction  # noqa: E402
-from pbz import common, mirror  # noqa: E402
+from pbz import common, mirror, mirror_txn  # noqa: E402
 
 
 def file_map(root):
@@ -27,6 +28,19 @@ def file_map(root):
             with open(path, "rb") as f:
                 out[rel] = f.read()
     return out
+
+
+def _audit_transaction_artifacts(case, *roots, ws=None, project=None,
+                                 pending=False, owner_lock=None):
+    for root in roots:
+        case.assertEqual(list(Path(root).rglob("*.pbz-tmp")), [], root)
+    if ws is not None and project is not None:
+        case.assertEqual(bool(mirror.pending_recovery(ws, project)), pending)
+        lock = Path(mirror._transaction_dir(ws, project)) / ".commit-lock"
+        if owner_lock is None:
+            case.assertFalse(os.path.lexists(lock), "operation left a commit lock")
+        else:
+            case.assertEqual(lock.read_bytes(), owner_lock)
 
 
 class RevertAtomicTests(unittest.TestCase):
@@ -68,6 +82,8 @@ class RevertAtomicTests(unittest.TestCase):
                 self.assertEqual(caught.exception.detail, self.project.name)
                 self.assertEqual(file_map(self.ws.mirror), before)
                 self.assertEqual(file_map(self.ws.private), private)
+                _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                             ws=self.ws, project=self.project, pending=True)
 
     def test_held_lock_preserves_owner_writes(self):
         directory = mirror._transaction_dir(self.ws, self.project)
@@ -87,6 +103,9 @@ class RevertAtomicTests(unittest.TestCase):
                 self.assertEqual(caught.exception.detail, "project commit lock is held")
                 self.assertEqual(file_map(self.ws.mirror), before)
                 self.assertEqual(file_map(self.ws.private), private)
+                _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                             ws=self.ws, project=self.project,
+                                             owner_lock=b"concurrent owner")
 
     def test_whole_file_result_control(self):
         result = mirror.revert(self.ws, self.project)
@@ -271,6 +290,52 @@ class RevertAtomicTests(unittest.TestCase):
         for dirpath, _dirs, names in os.walk(self.ws.root):
             for name in names:
                 self.assertFalse(name.endswith(".pbz-tmp"))
+
+        _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                     ws=self.ws, project=self.project)
+
+    def test_transaction_artifact_audit(self):
+        before = file_map(self.ws.mirror)
+        real_replace = os.replace
+        published = []
+        fired = []
+
+        def fail_second(source, destination):
+            if destination in self.paths and not fired:
+                if published:
+                    fired.append(destination)
+                    raise OSError("injected revert publication failure")
+                real_replace(source, destination)
+                published.append(destination)
+                return
+            return real_replace(source, destination)
+
+        with patch("os.replace", fail_second), self.assertRaises(common.PbzError) as caught:
+            mirror.revert(self.ws, self.project)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(published), 1)
+        self.assertEqual(len(fired), 1)
+        self.assertNotEqual(fired, published)
+        self.assertEqual(file_map(self.ws.mirror), before)
+        _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                     ws=self.ws, project=self.project)
+
+        lock = Path(mirror._transaction_dir(self.ws, self.project)) / ".commit-lock"
+        owner = b"synthetic owner"
+        lock.write_bytes(owner)
+        try:
+            with self.assertRaises(common.PbzError) as held:
+                mirror.revert(self.ws, self.project)
+            self.assertEqual(held.exception.code, "COMMIT_BUSY")
+            _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                         ws=self.ws, project=self.project, owner_lock=owner)
+            self.assertEqual(file_map(self.ws.mirror), before)
+        finally:
+            lock.unlink(missing_ok=True)
+        self.assertEqual(mirror.revert(self.ws, self.project)["result"], "REVERTED")
+        self.assertEqual(file_map(self.ws.mirror), self.baseline)
+        _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                     ws=self.ws, project=self.project)
 
     def test_unreadable_target_refuses_before_write(self):
         before = file_map(self.ws.mirror)

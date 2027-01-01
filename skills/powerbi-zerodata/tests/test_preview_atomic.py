@@ -17,9 +17,11 @@ from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
+sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 from pbz import cli, common, mcp, preview  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+from test_revert_atomic import _audit_transaction_artifacts  # noqa: E402
 
 PAGE = {"name": "p", "displayName": "Page", "width": 1280, "height": 720}
 
@@ -116,6 +118,7 @@ class PreviewAtomicTests(unittest.TestCase):
                 self.assertIn(_path_key(path), eligible_keys,
                               "completed write is not an eligible final destination")
         self.assertEqual(_files(self.ws.mirror), before)
+        _audit_transaction_artifacts(self, self.ws.mirror)
         self.assertEqual(open(seeded, "rb").read(), b"OLD")
         self.assertEqual(list(Path(self.ws.mirror).rglob("*.pbz-tmp")), [])
 
