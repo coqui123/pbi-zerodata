@@ -102,12 +102,16 @@ def publish(private_dir, project, summary, expected=None, blobs=None):
 def _publish_locked(private_dir, project, summary, expected, blobs):
     supplied = blobs
     blobs = {}
+    verified = {}
     for name in FILES:
         raw = (json.dumps(summary).encode("utf-8") if name == "index-summary.json" else
                supplied[name] if supplied is not None else
                read_checked(os.path.join(private_dir, name), root=private_dir))
-        if expected is not None and name in expected and hashlib.sha256(raw).hexdigest() != expected[name]:
-            raise PbzError("REFUSED", "private index changed before publication")
+        if expected is not None and name in expected:
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != expected[name]:
+                raise PbzError("REFUSED", "private index changed before publication")
+            verified[name] = digest
         blobs[name] = raw
     generation = "index-" + uuid.uuid4().hex
     directory = os.path.join(private_dir, generation)
@@ -117,7 +121,7 @@ def _publish_locked(private_dir, project, summary, expected, blobs):
         for name, raw in blobs.items():
             with open(os.path.join(directory, name), "xb") as handle:
                 handle.write(raw)
-            hashes[name] = hashlib.sha256(raw).hexdigest()
+            hashes[name] = verified.get(name) or hashlib.sha256(raw).hexdigest()
         manifest = {"complete": True, "generation": generation, "project": project, "sha256": hashes}
         write_text(os.path.join(private_dir, "index-current.json"), json.dumps(manifest), root=private_dir)
     except Exception:
