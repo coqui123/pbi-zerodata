@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -58,6 +59,18 @@ def kpi_problems(block, expected_target, segment):
 
 
 class PlanPureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="pbz-parity-template-")
+        cls.addClassCleanup(tmp.cleanup)
+        cls._template = os.path.join(tmp.name, "ws")
+        test_parity.build(cls._template)
+        private = os.path.join(tmp.name, "private")
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
+            ws = common.Workspace(cls._template)
+            cls._template_private = ws.private
+            mirror.pull(ws, ws.project())
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbzplan-")
         self.addCleanup(self.tmp.cleanup)
@@ -66,11 +79,11 @@ class PlanPureTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         self.root = os.path.join(self.tmp.name, "ws")
-        test_parity.build(self.root)
+        shutil.copytree(self._template, self.root)
         self.ws = common.Workspace(self.root)
         self.assertEqual(self.ws.private, os.path.join(private, self.ws.id))
         self.project = self.ws.project()
-        mirror.pull(self.ws, self.project)
+        shutil.copytree(self._template_private, self.ws.private)
 
     def _model(self):
         return tmdl.load_model(os.path.join(self.project.mirror_model, "definition"))
