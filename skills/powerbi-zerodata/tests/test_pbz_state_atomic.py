@@ -1508,5 +1508,32 @@ class T310T159WitnessTests(unittest.TestCase):
         self.assertEqual(len(bare_reads), 0, f"Bare open(...).read() lines {bare_reads}")
 
 
+
+class T157WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_pbz_state_atomic.py": {
+                "test_allocation_recovers_after_crash_while_locked": (
+                    'allocation_pull',
+                    'locked',
+                    '78',
+                    'mirror.recover',
+                    'mirror._detokenize',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
 if __name__ == "__main__":
     unittest.main()
