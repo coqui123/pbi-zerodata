@@ -2108,6 +2108,10 @@ class T310T147WitnessTests(__import__("unittest").TestCase):
 
 
 if __name__ == "__main__":
+    _witness = __import__("unittest").TestLoader().loadTestsFromTestCase(T310T1411WitnessTests)
+    _witness.addTests(__import__("unittest").TestLoader().loadTestsFromTestCase(T310T147WitnessTests))
+    if not __import__("unittest").TextTestRunner(verbosity=1).run(_witness).wasSuccessful():
+        sys.exit(1)
     test_guard_launches_use_fixture_private_root()
     test_guard_wave_matches_sequential_subset()
     sys.exit(main())

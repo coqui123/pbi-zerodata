@@ -4493,4 +4493,7 @@ class T310T2512WitnessTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    _witness = unittest.TestLoader().loadTestsFromTestCase(T310T2512WitnessTests)
+    if not unittest.TextTestRunner(verbosity=1).run(_witness).wasSuccessful():
+        sys.exit(1)
     sys.exit(main())
