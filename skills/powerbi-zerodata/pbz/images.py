@@ -523,12 +523,9 @@ def add(ws, project, path: str, name: str | None = None) -> dict:
         if item not in reg and not os.path.exists(os.path.join(rr, item)):
             break
     pend = _pending_dir(ws, project)
-    ops: list[tuple] = []
-    if os.path.isdir(pend):
-        for fname in list_names(pend):  # staged files whose registration was reverted
-            if fname not in reg:
-                ops.append(("delete", os.path.join(pend, fname)))
-    ops.append(("write_bytes", os.path.join(pend, item), data))
+    # Stage only this item: unrelated pending files are not this operation's
+    # to delete, so a successful add leaves them byte-identical (T20-5).
+    ops: list[tuple] = [("write_bytes", os.path.join(pend, item), data)]
     _register(doc, item)
     ops.append(("write", rjson, _render(text, doc), bom))
     _commit(ws, project, ops)

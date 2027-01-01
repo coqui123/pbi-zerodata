@@ -308,6 +308,32 @@ class ImageAtomicTests(unittest.TestCase):
                         self.assertNotIn(banned, value)
                 self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
 
+    # PKG-T4-01 GREEN T20-5
+    def test_image_add_remove_preserves_pending_orphan(self):
+        ws, project, png = self._project(report='{"settings": {"useStylableVisualContainerHeader": true}}',
+                                         visual='{"name": "v1"}')
+        pending = Path(images._pending_dir(ws, project))
+        orphan = pending / "left-behind.png"
+        _write(orphan, b"ORPHAN-BYTES")
+        report = Path(images._report_json(project.mirror_report))
+        report_key = os.path.relpath(report, ws.mirror)
+        before = _bytes(ws.mirror)
+        settings = json.loads(before.pop(report_key))["settings"]
+
+        result = images.add(ws, project, png)
+        item = result["item"]
+        self.assertIn(item, images.registered(report.read_text(encoding="utf-8")))
+        self.assertEqual((pending / item).read_bytes(), PNG)
+        after_add = _bytes(pending)
+        images.remove(ws, project, item)
+        self.assertEqual(images.registered(report.read_text(encoding="utf-8")), {})
+        self.assertEqual(json.loads(report.read_bytes())["settings"], settings)
+        self.assertEqual(after_add, {orphan.name: b"ORPHAN-BYTES", item: PNG})
+        self.assertEqual(_bytes(pending), {orphan.name: b"ORPHAN-BYTES"})
+        after = _bytes(ws.mirror)
+        del after[report_key]
+        self.assertEqual(after, before)
+
 
 if __name__ == "__main__":
     unittest.main()
