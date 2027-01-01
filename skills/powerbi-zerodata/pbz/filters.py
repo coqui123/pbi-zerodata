@@ -197,21 +197,43 @@ def build(model, field: str, values_in: list[str] | None = None, values_out: lis
 
 # ---------------------------------------------------------------- scopes
 
-def _strict_docs(project) -> None:
+def _doc_signature(path):
+    if os.name == "nt":
+        # st_ctime_ns is creation time on supported Windows Python versions.
+        return None
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_dev, getattr(info, "st_ino", None)
+
+
+def _doc_paths(project):
+    ddir = os.path.join(project.mirror_report, "definition")
+    for cur, _d, fs in walk_tree(ddir):
+        for name in fs:
+            if name in ("report.json", "page.json", "visual.json"):
+                yield os.path.join(cur, name)
+
+
+def _strict_docs(project, collect=False):
     """Mutation reads every filter document first. A bad sibling is REFUSED, path only."""
     ddir = os.path.join(project.mirror_report, "definition")
     if not os.path.isdir(ddir):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
-    for cur, _d, fs in walk_tree(ddir):
-        for name in fs:
-            if name not in ("report.json", "page.json", "visual.json"):
-                continue
-            path = os.path.join(cur, name)
-            rel = os.path.relpath(path, project.ws.mirror).replace("\\", "/")
-            try:
-                json.loads(read_text_checked(path, root=_mirror_root(project))[0])
-            except (OSError, UnicodeError, ValueError):
-                raise PbzError("REFUSED", rel) from None
+    docs = {} if collect else None
+    for path in _doc_paths(project):
+        rel = os.path.relpath(path, project.ws.mirror).replace("\\", "/")
+        try:
+            # Capture before reading so an edit during the read invalidates the snapshot.
+            signature = _doc_signature(path) if collect else None
+            text, _ = read_text_checked(path, root=_mirror_root(project))
+            doc = json.loads(text)
+            if docs is not None:
+                docs[path] = (signature, doc)
+        except (OSError, UnicodeError, ValueError):
+            raise PbzError("REFUSED", rel) from None
+    return docs
 
 
 def _dump(doc: dict) -> str:
@@ -252,17 +274,18 @@ def _scope_file(project, page: str | None, visual: str | None, report: bool) -> 
     raise PbzError("NOT_FOUND", f"page {page}")
 
 
+def _filter_names(doc) -> set:
+    return {x.get("name") for x in (doc.get("filterConfig") or {}).get("filters") or [] if isinstance(x, dict)}
+
+
 def _all_filter_names(project) -> set:
     names = set()
-    ddir = os.path.join(project.mirror_report, "definition")
-    for cur, _d, fs in walk_tree(ddir):
-        for f in fs:
-            if f in ("report.json", "page.json", "visual.json"):
-                try:
-                    d = json.loads(read_text_checked(os.path.join(cur, f), root=_mirror_root(project))[0])
-                except ValueError:
-                    continue
-                names |= {x.get("name") for x in (d.get("filterConfig") or {}).get("filters") or [] if isinstance(x, dict)}
+    for path in _doc_paths(project):
+        try:
+            doc = json.loads(read_text_checked(path, root=_mirror_root(project))[0])
+        except ValueError:
+            continue
+        names |= _filter_names(doc)
     return names
 
 
@@ -304,17 +327,37 @@ def _summary(flt: dict) -> str:
 
 def add(ws, project, field: str, page: str | None = None, visual: str | None = None, report: bool = False,
         values_in=None, values_out=None, where=None, top=None, by=None, bottom=False, dry_run: bool = False) -> dict:
-    _strict_docs(project)
+    docs = _strict_docs(project, collect=True)
     model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
     path, scope = _scope_file(project, page, visual, report)
     flt = build(model, field, values_in, values_out, where, top, by, bottom)
     if "Measure" in flt["field"] and not visual:
         raise PbzError("BAD_REQUEST", "measure filters work at visual level only: name the visual")
-    taken = _all_filter_names(project)
-    while flt["name"] in taken:
-        flt["name"] = _id()
+    taken = set()
+    for sibling in _doc_paths(project):
+        if sibling == path:
+            continue
+        signature, cached = docs.get(sibling, (None, None))
+        if signature is None or _doc_signature(sibling) != signature:
+            try:
+                cached = json.loads(read_text_checked(sibling, root=_mirror_root(project))[0])
+            except (FileNotFoundError, ValueError):
+                continue
+        taken |= _filter_names(cached)
+    signature = _doc_signature(path)
     text, bom = read_text_checked(path, root=ws.mirror)
-    doc = json.loads(text)
+    while True:
+        doc = json.loads(text)
+        occupied = taken | _filter_names(doc)
+        while flt["name"] in occupied:
+            flt["name"] = _id()
+        current_signature = _doc_signature(path)
+        if signature is not None and current_signature == signature:
+            break
+        current_text, current_bom = read_text_checked(path, root=ws.mirror)
+        if current_signature is None and (current_text, current_bom) == (text, bom):
+            break
+        signature, text, bom = current_signature, current_text, current_bom
     filters = doc.setdefault("filterConfig", {}).setdefault("filters", [])
     filters.append(flt)
     return _commit_json(path, bom, _dump(doc), dry_run, {

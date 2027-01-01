@@ -511,14 +511,12 @@ def _resolve_translation(model, kind: str, table: str, obj: str):
     raise PbzError("BAD_REQUEST", "objectType is table, column, measure or hierarchy")
 
 
-def _apply_one(text: str, rel: str, model, code: str, kind: str, table: str, name: str, prop: str, value: str) -> str:
-    """Same culture-tree edits as translate(), on one in-memory document."""
-    mname = model.model_node.name if model.model_node is not None else "Model"
+def _translation_object(text, doc, rel, mname, code, kind, table, name):
+    """Find the translation object, appending and reparsing missing ancestors."""
 
     def parse():
         return tmdl.parse(rel, text)
 
-    doc = parse()
     root = next((n for n in doc.nodes if n.kind == "cultureInfo"), None)
     if root is None:
         raise PbzError("BAD_REQUEST", f"culture {code} has no cultureInfo declaration")
@@ -549,8 +547,7 @@ def _apply_one(text: str, rel: str, model, code: str, kind: str, table: str, nam
             doc = parse()
             mnode = _child(_child(next(n for n in doc.nodes if n.kind == "cultureInfo"), "translations", ""), "model", mname)
             obj = _child(_child(mnode, "table", tname), kind, name)
-    edits = tmdl.prop_edit(doc, obj, prop, value)
-    return apply_edits(text, sorted(edits)) if edits else text
+    return text, doc, obj
 
 
 def _add_ref_text(text: str, kind: str, name: str) -> str:
@@ -606,9 +603,57 @@ def translation_import(ws, project, path: str) -> dict:
             texts[rel] = read_definition_text(full)[0]
         else:
             texts[rel] = f"cultureInfo {code}\n\n\ttranslations\n\n\t\tmodel {_q(mname)}\n"
+    docs = {}
+    pending = {}
     for code, kind, table, name, prop, value in planned:
         rel = f"cultures/{code}.tmdl"
-        texts[rel] = _apply_one(texts[rel], rel, model, code, kind, table, name, prop, value)
+        if rel not in docs:
+            docs[rel] = tmdl.parse(rel, texts[rel])
+            pending[rel] = {}
+        text, doc, obj = _translation_object(texts[rel], docs[rel], rel, mname, code, kind, table, name)
+        texts[rel], docs[rel] = text, doc
+        # Validate now so this row's refusal precedes any later ancestor error.
+        tmdl.prop_edit(doc, obj, prop, value)
+        identity = []
+        while obj is not None:
+            identity.append((obj.kind, obj.name))
+            obj = obj.parent
+        pending[rel].setdefault((tuple(reversed(identity)), prop), []).append(value)
+    for rel, rows in pending.items():
+        doc = docs[rel]
+        edits = []
+        eof_insert = False
+        # New properties at the same offset appear in reverse first-seen order.
+        for (identity, prop), values in reversed(rows.items()):
+            root, *children = identity
+            obj = next(n for n in doc.nodes if (n.kind, n.name) == root and n.parent is None)
+            for kind, name in children:
+                obj = _child(obj, kind, name)
+            if len(values) == 1:
+                prop_edits = tmdl.prop_edit(doc, obj, prop, values[0])
+            else:
+                # Surrounding spaces prevent a match against a stripped value.
+                sentinel = " translation value "
+                prop_edits = tmdl.prop_edit(doc, obj, prop, sentinel)
+                start, end, replacement = prop_edits[0]
+                # A valued property replaces only its value. A bare line has no value yet.
+                current = doc.text[start:end] if replacement == sentinel else None
+                for value in values:
+                    if current is None or current.strip() != value:
+                        current = value
+                if replacement.endswith("\n"):
+                    prop_edits = tmdl.prop_edit(doc, obj, prop, current)
+                else:
+                    prop_edits = [(start, end, replacement.replace(sentinel, current))]
+            for start, end, replacement in prop_edits:
+                if start == end == len(doc.text) and replacement.startswith(("\n", "\r\n")):
+                    # A declaration without its own line ending needs only one separator.
+                    if eof_insert:
+                        replacement = replacement[2 if replacement.startswith("\r\n") else 1:]
+                    eof_insert = True
+                edits.append((start, end, replacement))
+        if edits:
+            texts[rel] = apply_edits(texts[rel], edits)
     model_path = os.path.join(mdef, "model.tmdl")
     model_text, model_bom = read_definition_text(model_path)
     new_model = model_text

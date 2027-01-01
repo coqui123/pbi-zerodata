@@ -734,6 +734,34 @@ class DaxCatalogArgcTests(unittest.TestCase):
     call's own parentheses do not, so F() and ALL() stay at zero.
     """
 
+    def test_a_daxcatalog_4_nested_calls_text_accesses(self):
+        names = [f"F{i}" for i in range(1, 33)]
+        expr = "".join(f"{name}(" for name in names) + "1" + ")" * len(names)
+        accesses = 0
+        lex_dax = daxcatalog.lexers.lex_dax
+
+        class CountedToken(daxcatalog.lexers.Tok):
+            def __getattribute__(self, name):
+                nonlocal accesses
+                accesses += name == "text"
+                return super().__getattribute__(name)
+
+        def counted_tokens(*args, **kwargs):
+            return [CountedToken(**vars(token)) for token in lex_dax(*args, **kwargs)]
+
+        with patch.object(daxcatalog.lexers, "lex_dax", counted_tokens):
+            self.assertEqual(daxcatalog.calls(expr), [(name, 1) for name in names])
+        for source, expected in (
+            ("F({)}", []), ("F(,)", [("F", 1)]), ("F(,1)", [("F", 2)]),
+            ("F(G(),)", [("F", 1), ("G", 0)]), ("F(1", []),
+            ("F({1,2},3)", [("F", 2)]), ("F({)}(1)", [("F", 1)]),
+            ("F(}G())", [("F", 0), ("G", 0)]),
+            ("F(1}G())", [("F", 1), ("G", 0)]), ("F(})()", []),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(daxcatalog.calls(source), expected)
+        self.assertLessEqual(accesses, 194, "A-daxcatalog-4 token text accesses")
+
     def test_nested_empty_groups_count_as_arguments(self):
         cases = [
             ("F({})", [("F", 1)]),

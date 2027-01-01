@@ -23,18 +23,29 @@ def date_tables(model) -> set[str]:
 
 def expanded(model, table: str) -> set[str]:
     """Tables in the expanded table of `table` (follow many -> one along active relationships)."""
+    return _expanded(_active_adjacency(model), table)
+
+
+def _active_adjacency(model):
+    adjacency = {}
+    for r in model.relationships:
+        if r.active:
+            adjacency.setdefault(r.from_table, []).append(r.to_table)
+    return adjacency
+
+
+def _expanded(adjacency, table):
     seen, todo = {table}, [table]
     while todo:
         t = todo.pop()
-        for r in model.relationships:
-            if r.active and r.from_table == t and r.to_table not in seen:
-                seen.add(r.to_table)
-                todo.append(r.to_table)
+        for target in adjacency.get(t, ()):
+            if target not in seen:
+                seen.add(target)
+                todo.append(target)
     return seen
 
 
-def _whole_table_calls(expr: str, funcs=("REMOVEFILTERS", "ALL", "ALLNOBLANKROW", "ALLCROSSFILTERED")):
-    sig = lexers.significant(lexers.lex_dax(expr))
+def _whole_table_calls(sig, funcs=("REMOVEFILTERS", "ALL", "ALLNOBLANKROW", "ALLCROSSFILTERED")):
     for i, t in enumerate(sig):
         if t.kind == "ident" and t.text.upper() in funcs and i + 3 < len(sig) and sig[i + 1].text == "(":
             a = sig[i + 2]
@@ -52,6 +63,8 @@ def run(model) -> list[dict]:
                         "message": f"measure name also used in table {seen[key]}"})
         seen[key] = m.table
     dates = date_tables(model)
+    adjacency = _active_adjacency(model)
+    expansions = {}
     names = {t.lower() for t in model.tables}
     for m in model.all_measures():
         if m.node is not None and "formatString" in m.node.props \
@@ -60,7 +73,8 @@ def run(model) -> list[dict]:
             out.append({"severity": "error", "code": "FORMAT_STRING_CONFLICT", "where": f"{m.table}[{m.name}]",
                         "message": "measure has both formatString and formatStringDefinition; Desktop refuses to "
                                    "open the model (pbz repair drops the static formatString)"})
-        for fn, tab in _whole_table_calls(m.expression):
+        sig = lexers.significant(lexers.lex_dax(m.expression))
+        for fn, tab in _whole_table_calls(sig):
             if tab.lower() not in names:
                 continue
             resolved = tab
@@ -68,12 +82,13 @@ def run(model) -> list[dict]:
                 matches = [t for t in model.tables if t.lower() == tab.lower()]
                 if len(matches) == 1:
                     resolved = matches[0]
-            hit = sorted(d for d in expanded(model, resolved) & dates if d != resolved)
+            if resolved not in expansions:
+                expansions[resolved] = _expanded(adjacency, resolved)
+            hit = sorted(d for d in expansions[resolved] & dates if d != resolved)
             if hit:
                 out.append({"severity": "warning", "code": "EXPANDED_TABLE_CLEARS_DATE", "where": f"{m.table}[{m.name}]",
                             "message": f"{fn}('{resolved}') also clears filters on {', '.join(hit)} through the expanded "
                                        f"table. Scope it to columns or use ALLSELECTED for the selected window."})
-        sig = lexers.significant(lexers.lex_dax(m.expression))
 
         def var_assignment(i):
             return (2 <= i < len(sig) and sig[i].text == "=" and sig[i - 1].kind == "ident"

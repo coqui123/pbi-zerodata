@@ -35,6 +35,9 @@ _IDENT_M = re.compile(r"[A-Za-z_À-￿][A-Za-z0-9_.À-￿]*")
 _OPS = ["==", "<>", "<=", ">=", "&&", "||", "=>", "..", "...", "=", "<", ">", "+", "-", "*", "/", "&", "^",
         "(", ")", "{", "}", ",", ";", ":", "!", "?", "@", "#", "."]
 
+_OPS_SORTED = tuple(sorted(_OPS, key=len, reverse=True))
+_M_BRACKET = re.compile(r"\[\s*([^\[\]=,\"#]+?)\s*\]")
+
 
 def _quoted(src: str, i: int, q: str, one_line: bool = False) -> tuple[int, str]:
     """Scan a quote-delimited token starting at src[i] == q, doubled quote escapes. Returns (end, value).
@@ -131,7 +134,7 @@ def lex_dax(src: str, base: int = 0) -> list[Tok]:
                 toks.append(Tok("ident", base + i, base + m.end(), m.group(0), m.group(0)))
                 i = m.end()
                 continue
-            for op in sorted(_OPS, key=len, reverse=True):
+            for op in _OPS_SORTED:
                 if src.startswith(op, i):
                     toks.append(Tok("op", base + i, base + i + len(op), op))
                     i += len(op)
@@ -178,10 +181,10 @@ def lex_m(src: str, base: int = 0) -> list[Tok]:
         elif c == "[":
             # field access / record field name: [Name] or [#"Name"]; record literals [a = 1] are
             # lexed as an opening bracket token followed by normal tokens.
-            m = re.match(r"\[\s*([^\[\]=,\"#]+?)\s*\]", src[i:])
+            m = _M_BRACKET.match(src, i)
             if m:
-                toks.append(Tok("bracket", base + i, base + i + m.end(), m.group(0), m.group(1).strip()))
-                i += m.end()
+                toks.append(Tok("bracket", base + i, base + m.end(), m.group(0), m.group(1).strip()))
+                i = m.end()
             else:
                 toks.append(Tok("op", base + i, base + i + 1, "["))
                 i += 1
@@ -201,7 +204,7 @@ def lex_m(src: str, base: int = 0) -> list[Tok]:
                 toks.append(Tok("ident", base + i, base + m.end(), m.group(0), m.group(0)))
                 i = m.end()
                 continue
-            for op in sorted(_OPS, key=len, reverse=True):
+            for op in _OPS_SORTED:
                 if src.startswith(op, i):
                     toks.append(Tok("op", base + i, base + i + len(op), op))
                     i += len(op)

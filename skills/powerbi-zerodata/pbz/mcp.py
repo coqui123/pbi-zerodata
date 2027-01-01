@@ -171,17 +171,32 @@ def _encode(response):
     return json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
 
 
+def _limited_response(response, tool):
+    return {"jsonrpc": "2.0", "id": response.get("id"), "result": (
+        _operation_error(tool, "OUTPUT_LIMIT") if tool else
+        _result({"ok": False, "error": "OUTPUT_LIMIT"}, True))}
+
+
 def _wire_response(response, tool=None):
-    # Encoding is bounded by the raw/decoded budgets before entering this function.
     if len(_encode(response)) <= WIRE_LIMIT:
         return response
-    limited = {"jsonrpc": "2.0", "id": response.get("id")}
-    limited["result"] = _operation_error(tool, "OUTPUT_LIMIT") if tool else _result(
-        {"ok": False, "error": "OUTPUT_LIMIT"}, True)
-    # An arbitrarily large request id must not defeat the final wire budget.
+    limited = _limited_response(response, tool)
     if len(_encode(limited)) > WIRE_LIMIT:
         limited["id"] = None
     return limited
+
+
+def _wire_bytes(response, tool=None) -> bytes:
+    encoded = _encode(response)
+    if len(encoded) <= WIRE_LIMIT:
+        return encoded
+    limited = _limited_response(response, tool)
+    encoded = _encode(limited)
+    # An arbitrarily large request id must not defeat the final wire budget.
+    if len(encoded) > WIRE_LIMIT:
+        limited["id"] = None
+        return _encode(limited)
+    return encoded
 
 
 S, B, I, N, O = {"type": "string"}, {"type": "boolean"}, {"type": "integer"}, {"type": "number"}, {"type": "object"}
@@ -838,8 +853,7 @@ def call_tool(name: str, args: dict, workspace: str | None, project: str | None,
         return _operation_error(tool, "INTERNAL_ERROR")
     if not isinstance(payload, dict):
         return _operation_error(tool, "INTERNAL_ERROR")
-    result = {"content": [{"type": "text", "text": text}], "isError": code != 0}
-    return _wire_response({"jsonrpc": "2.0", "id": 0, "result": result}, tool)["result"]
+    return {"content": [{"type": "text", "text": text}], "isError": code != 0}
 
 
 def _result(obj: dict, is_error: bool) -> dict:
@@ -850,33 +864,35 @@ def _error(mid, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
 
 
-def handle(msg, workspace: str | None, project: str | None) -> dict | None:
+def _handle(msg, workspace: str | None, project: str | None):
     """One incoming message -> response (None for notifications and client responses)."""
     if isinstance(msg, list):
-        return _error(None, -32600, "batch requests are not supported")
+        return _error(None, -32600, "batch requests are not supported"), None
     if not isinstance(msg, dict):
-        return _error(None, -32600, "invalid request")
+        return _error(None, -32600, "invalid request"), None
     mid = msg.get("id")
     if not (isinstance(mid, str)
             or (isinstance(mid, int) and not isinstance(mid, bool))
             or (isinstance(mid, float) and math.isfinite(mid))):
         mid = None
     if msg.get("jsonrpc") != "2.0":
-        return _error(mid, -32600, "invalid request")
+        return _error(mid, -32600, "invalid request"), None
     method = msg.get("method")
     if method is None:  # a response to a server request (this server sends none) or junk
-        return None if ("result" in msg or "error" in msg) else _error(mid, -32600, "invalid request")
+        if "result" in msg or "error" in msg:
+            return None, None
+        return _error(mid, -32600, "invalid request"), None
     if not isinstance(method, str):
-        return _error(mid, -32600, "invalid request")
+        return _error(mid, -32600, "invalid request"), None
     if method.startswith("notifications/"):
-        return None
+        return None, None
     if "id" in msg and mid is None:
-        return _error(None, -32600, "invalid request")
+        return _error(None, -32600, "invalid request"), None
     if "id" not in msg:
-        return None
+        return None, None
     params = msg.get("params", {})
     if not isinstance(params, dict):
-        return _error(mid, -32602, "params must be an object")
+        return _error(mid, -32602, "params must be an object"), None
     if method == "initialize":
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
@@ -890,16 +906,23 @@ def handle(msg, workspace: str | None, project: str | None) -> dict | None:
         name = params.get("name")
         args = params.get("arguments") if params.get("arguments") is not None else {}
         if not isinstance(name, str) or not isinstance(args, dict):
-            return _error(mid, -32602, "tools/call needs name and an arguments object")
+            return _error(mid, -32602, "tools/call needs name and an arguments object"), None
         try:
             result = call_tool(name, args, workspace, project, mid)
         except ToolError as e:
-            return _error(mid, -32602, str(e))
+            return _error(mid, -32602, str(e)), None
     else:
-        return _error(mid, -32601, f"method not found: {method}")
-    return _wire_response(
-        {"jsonrpc": "2.0", "id": mid, "result": result},
-        BY_NAME.get(params.get("name")) if method == "tools/call" else None)
+        return _error(mid, -32601, f"method not found: {method}"), None
+    tool = BY_NAME.get(params.get("name")) if method == "tools/call" else None
+    return {"jsonrpc": "2.0", "id": mid, "result": result}, tool
+
+
+def handle(msg, workspace: str | None, project: str | None) -> dict | None:
+    """One incoming message -> response (None for notifications and client responses)."""
+    response, tool = _handle(msg, workspace, project)
+    if response is None or "error" in response:
+        return response
+    return _wire_response(response, tool)
 
 
 def serve(workspace: str | None = None, project: str | None = None) -> int:
@@ -923,6 +946,7 @@ def serve(workspace: str | None = None, project: str | None = None) -> int:
                     if not chunk or chunk.endswith(b"\n"):
                         break
         line = raw.strip()
+        wire = None
         if size > limit:
             resp = _error(None, -32600, "message too large")  # never parsed, so the id is unknowable
         elif not line:
@@ -934,11 +958,13 @@ def serve(workspace: str | None = None, project: str | None = None) -> int:
                 resp = _error(None, -32700, "parse error")
             else:
                 try:
-                    resp = handle(msg, ws, project)
+                    resp, tool = _handle(msg, ws, project)
+                    if resp is not None:
+                        wire = _wire_bytes(resp, tool)
                 except Exception:  # never let one bad message kill the server or leak a traceback
                     resp = _error(msg.get("id") if isinstance(msg, dict) else None, -32603, "internal error")
         if resp is not None:
-            out.write(_encode(_wire_response(resp)))
+            out.write(wire if wire is not None else _wire_bytes(resp))
             out.flush()
     sys.stderr.write("pbz mcp: stdin closed\n")
     return 0
