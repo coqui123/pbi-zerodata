@@ -203,7 +203,7 @@ class CioutJUnitFingerprintingTests(unittest.TestCase):
             bytes_before = handle.read()
 
         # Baseline with 14,085 fingerprints serializes to 1,000,071 bytes (> 1,000,000)
-        doc_14085 = [{"rule": f"R_{i:05d}", "code": "C", "object": f"O_{i:05d}", "where": "w"} for i in range(14085)]
+        doc_14085 = list(doc_14084) + [{"rule": "R_14084", "code": "C", "object": "O_14084", "where": "w"}]
         with self.assertRaises(common.PbzError) as cm:
             ciout.save_baseline(self.ws, "boundary", doc_14085)
         self.assertEqual(cm.exception.code, "REFUSED")
