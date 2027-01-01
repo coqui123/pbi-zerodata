@@ -1349,17 +1349,22 @@ class RegionBenchmarkProbeTests(__import__("unittest").TestCase):
     def test_benchmark_mode_wiring(self):
         with open(os.path.abspath(__file__), encoding="utf-8") as handle:
             src = handle.read()
-        # Exclude this probe class so its own literals cannot satisfy the checks.
-        start = src.index("class RegionBenchmarkProbeTests")
-        end = src.index("class MonolithHygieneProbeTests")
-        src = src[:start] + src[end:]
+        # Exclude this probe class (by AST node span) so its own literals
+        # cannot satisfy the checks.
+        import ast
+        lines = src.splitlines(keepends=True)
+        for node in ast.parse(src).body:
+            if isinstance(node, ast.ClassDef) and node.name == "RegionBenchmarkProbeTests":
+                del lines[node.lineno - 1:node.end_lineno]
+                break
+        src = "".join(lines)
         self.assertIn("--regions-benchmark", src)
         self.assertIn("ratio < 2.5", src)
         self.assertIn("benchmark=benchmark", src)
         workflow = os.path.join(os.path.dirname(os.path.dirname(SKILL)),
                                 ".github", "workflows", "tests.yml")
         with open(workflow, encoding="utf-8") as handle:
-            self.assertIn("region-benchmark", handle.read())
+            self.assertIn("--regions-benchmark", handle.read())
 
 
 class MonolithHygieneProbeTests(__import__("unittest").TestCase):

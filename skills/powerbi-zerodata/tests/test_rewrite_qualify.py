@@ -43,7 +43,9 @@ class QualifyUnitTests(unittest.TestCase):
                 "\tcolumn Amount\n\t\tdataType: double\n"
             ),
         })
-        assert cls.model.measure("Bob Margin").table == "Bob's Sales"
+        actual = cls.model.measure("Bob Margin").table
+        if actual != "Bob's Sales":
+            raise AssertionError(f"Expected Bob's Sales, got {actual!r}")
         cls.measure_m = cls.model.measure("M")
 
     def q(self, expr):
@@ -328,11 +330,15 @@ class QualifyFixtureProbeTests(unittest.TestCase):
                 try:
                     for _ in range(3):
                         case = QualifyRunValidationTests()
-                        case.setUp()
-                        case.doCleanups()
+                        try:
+                            case.setUp()
+                        finally:
+                            case.doCleanups()
                 finally:
-                    QualifyRunValidationTests.tearDownClass()
-                    QualifyRunValidationTests.doClassCleanups()
+                    try:
+                        QualifyRunValidationTests.tearDownClass()
+                    finally:
+                        QualifyRunValidationTests.doClassCleanups()
         finally:
             ParityTemplate.reset()
         self.assertEqual(counts, {"build": 1, "pull": 1})

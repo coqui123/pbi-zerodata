@@ -347,12 +347,16 @@ class RefactorFixtureProbeTests(unittest.TestCase):
                 try:
                     for _ in range(8):
                         case = RefactorTests()
-                        case.setUp()
-                        case.fixture()
-                        case.doCleanups()
+                        try:
+                            case.setUp()
+                            case.fixture()
+                        finally:
+                            case.doCleanups()
                 finally:
-                    RefactorTests.tearDownClass()
-                    RefactorTests.doClassCleanups()
+                    try:
+                        RefactorTests.tearDownClass()
+                    finally:
+                        RefactorTests.doClassCleanups()
         finally:
             ParityTemplate.reset()
         self.assertEqual(counts, {"build": 1, "pull": 1})
