@@ -309,6 +309,22 @@ class ImageAtomicTests(unittest.TestCase):
                 self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
 
     # PKG-T4-01 GREEN T20-5
+    def test_image_add_skips_occupied_pending_name(self):
+        ws, project, png = self._project()
+        pending = Path(images._pending_dir(ws, project))
+        orphan = pending / "dot000000000000001.png"
+        _write(orphan, b"ORPHAN-BYTES")
+
+        with patch.object(images.secrets, "randbelow", side_effect=[1, 2]):
+            result = images.add(ws, project, png)
+
+        item = "dot000000000000002.png"
+        self.assertEqual(result["result"], "STAGED")
+        self.assertEqual(result["item"], item)
+        self.assertEqual(_bytes(pending), {orphan.name: b"ORPHAN-BYTES", item: PNG})
+        report = Path(images._report_json(project.mirror_report))
+        self.assertEqual(set(images.registered(report.read_text(encoding="utf-8"))), {item})
+
     def test_image_add_remove_preserves_pending_orphan(self):
         ws, project, png = self._project(report='{"settings": {"useStylableVisualContainerHeader": true}}',
                                          visual='{"name": "v1"}')

@@ -517,12 +517,14 @@ def add(ws, project, path: str, name: str | None = None) -> dict:
                     "next": _next(item)}
     stem = _stem(os.path.splitext(name)[0] if name else os.path.splitext(os.path.basename(src))[0])
     rr = _rr_dir(project.report_dir)
-    item = ""
+    pend = _pending_dir(ws, project)
     for _ in range(20):
         item = f"{stem}{secrets.randbelow(10 ** 15):015d}{ext}"
-        if item not in reg and not os.path.exists(os.path.join(rr, item)):
+        if (item not in reg and not os.path.exists(os.path.join(rr, item))
+                and not os.path.exists(os.path.join(pend, item))):
             break
-    pend = _pending_dir(ws, project)
+    else:
+        raise PbzError("NAME_COLLISION", "could not select an unused image item name")
     # Stage only this item: unrelated pending files are not this operation's
     # to delete, so a successful add leaves them byte-identical (T20-5).
     ops: list[tuple] = [("write_bytes", os.path.join(pend, item), data)]
