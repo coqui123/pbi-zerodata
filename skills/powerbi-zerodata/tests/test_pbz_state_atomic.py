@@ -113,6 +113,30 @@ def _synthetic_allocation_pull(root, private, name):
         allocation_pull(root, private, name)
 
 
+def _paused_waiver_save(root, payload, ready, resume):
+    ws = Workspace(root)
+    path = Path(ws.pbz_dir, "audit", "waivers.json")
+    real = os.replace
+
+    def hold(source, destination):
+        if Path(destination) == path:
+            if json.loads(Path(source).read_bytes()) != payload:
+                raise AssertionError("replacement source is not the complete new payload")
+            ready.set()
+            if not resume.wait(15):
+                raise TimeoutError("replacement was not released")
+        return real(source, destination)
+
+    with patch("os.replace", hold):
+        audit._save_json(ws, ("audit", "waivers.json"), payload)
+
+
+def _read_waiver_after_death(root, expected):
+    actual = audit._load_json(Workspace(root), ("audit", "waivers.json"), None)
+    if actual != expected:
+        raise AssertionError(f"expected {expected!r}, got {actual!r}")
+
+
 class StateAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -473,6 +497,109 @@ class StateAtomicTests(unittest.TestCase):
                 detokenized, unknown = mirror._detokenize(rel, text, tm)
                 self.assertFalse(unknown)
                 self.assertEqual(detokenized.encode(), Path(mirror._real_path(ws, rel)).read_bytes())
+
+    def test_checked_read_during_atomic_waiver_replacements(self):
+        from concurrent.futures import Future
+        from threading import Event, Thread
+
+        parts = ("audit", "waivers.json")
+        path = Path(self.ws.pbz_dir, *parts)
+        payloads = ({"a": {"reason": "old" * 4096}, "shared": {"reason": "one"}},
+                    {"b": {"reason": "new" * 8192}, "shared": {"reason": "two"}})
+        audit._save_json(self.ws, parts, payloads[0])
+        phases = [(Event(), Event(), Event()) for _ in range(8)]
+        real = os.replace
+        current = 0
+
+        def hold(source, destination):
+            if Path(destination) == path:
+                ready, resume, _done = phases[current]
+                ready.set()
+                if not resume.wait(5):
+                    raise TimeoutError("reader did not release replacement")
+            return real(source, destination)
+
+        def publish():
+            nonlocal current
+            for current, (_ready, _resume, done) in enumerate(phases):
+                audit._save_json(self.ws, parts, payloads[(current + 1) % 2])
+                done.set()
+
+        finished = Future()
+
+        def writer():
+            try:
+                publish()
+            except BaseException as exc:
+                finished.set_exception(exc)
+            else:
+                finished.set_result(None)
+
+        observed = 0
+        worker = Thread(target=writer, daemon=True)
+        with patch("os.replace", hold):
+            worker.start()
+            try:
+                for index, (ready, resume, done) in enumerate(phases):
+                    self.assertTrue(ready.wait(5), "writer did not prepare replacement")
+                    self.assertEqual(audit._load_json(self.ws, parts, None), payloads[index % 2])
+
+                    def publish_during_read(_path):
+                        # Land between the checked stat and open, before a reader can
+                        # hold a Windows handle that prevents replacement.
+                        resume.set()
+                        self.assertTrue(done.wait(5), "writer did not publish replacement")
+
+                    with patch.object(common, "_read_checked_hook", publish_during_read):
+                        try:
+                            result = read_checked(path, root=self.ws.root)
+                        except PbzError as exc:
+                            # The checked reader can refuse an observed identity change.
+                            self.assertEqual(exc.code, "UNSAFE_PATH")
+                        else:
+                            self.assertIn(json.loads(result), payloads)
+                    self.assertTrue(done.is_set())
+                    self.assertEqual(audit._load_json(self.ws, parts, None), payloads[(index + 1) % 2])
+                    observed += 1
+            finally:
+                for _ready, resume, _done in phases:
+                    resume.set()
+                worker.join(10)
+                self.assertFalse(worker.is_alive(), "waiver writer did not exit")
+        finished.result(timeout=0)
+        self.assertEqual(observed, len(phases))
+
+    def test_kill_after_waiver_temp_preparation(self):
+        ctx = multiprocessing.get_context("spawn")
+        parts = ("audit", "waivers.json")
+        path = Path(self.ws.pbz_dir, *parts)
+        old = {"old": {"reason": "committed"}}
+        new = {"new": {"reason": "prepared"}}
+        for expected in (None, old):
+            with self.subTest(existing=expected is not None):
+                if expected is not None:
+                    audit._save_json(self.ws, parts, old)
+                before = path.read_bytes() if expected is not None else None
+                ready, resume = ctx.Event(), ctx.Event()
+                child = self._start_process(ctx.Process(
+                    target=_paused_waiver_save, args=(self.ws.root, new, ready, resume),
+                ))
+                try:
+                    self.assertTrue(ready.wait(10), "writer did not prepare temporary payload")
+                    child.kill()
+                    child.join(5)
+                    self.assertFalse(child.is_alive())
+                    self.assertNotEqual(child.exitcode, 0)
+                    reader = self._start_process(ctx.Process(
+                        target=_read_waiver_after_death, args=(self.ws.root, expected),
+                    ))
+                    self._join_process(reader)
+                    if before is None:
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(path.read_bytes(), before)
+                finally:
+                    self._cleanup_process(child)
 
     def test_governance_allocator_lock_wraps_load_allocate_save(self):
         active = []
