@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from inspect import getsource
 from pathlib import Path
 from unittest.mock import patch
 
@@ -205,7 +206,56 @@ class GovernanceAtomicTests(unittest.TestCase):
         self.assertEqual(list(Path(mdef).rglob("*.pbz-tmp")), [])
 
 
-def _role_state(path):
+def _extract_role_state(path):
+    path = Path(path)
+    text = path.read_bytes().decode("utf-8")
+    doc = tmdl.parse(str(path), text)
+    state = {key: {} for key in (
+        "perms", "filters", "filters_raw", "parents", "annotations", "described", "fenced",
+        "counts", "child_counts",
+    )}
+    for node in doc.nodes:
+        if node.kind != "tablePermission":
+            continue
+        name = node.name
+        state["counts"][name] = state["counts"].get(name, 0) + 1
+        if "metadataPermission" in node.props:
+            state["perms"][name + "|"] = node.props.get("metadataPermission")
+        for child in node.children:
+            if child.kind == "columnPermission":
+                key = name + "|" + child.name
+                state["perms"][key] = child.props.get("metadataPermission")
+                state["child_counts"][key] = state["child_counts"].get(key, 0) + 1
+        state["filters"][name] = (
+            " ".join(text[node.expr.start:node.expr.end].split()) if node.expr else None
+        )
+        state["filters_raw"][name] = (
+            text[node.expr.start:node.expr.end] if node.expr else None
+        )
+        state["parents"][name] = (
+            node.parent.name if node.parent and node.parent.kind == "role" else None
+        )
+        state["annotations"][name] = [
+            child.name + "=" + " ".join(
+                text[region.start:region.end].split()
+            )
+            for child in node.children if child.kind == "annotation"
+            for region in doc.regions_for(child) if region.prop == "value"
+        ]
+        state["described"][name] = any(
+            region.prop == "description" for region in doc.regions_for(node)
+        )
+        declaration = doc.lines[node.line][1]
+        state["fenced"][name] = declaration.partition("=")[2].lstrip().startswith("```")
+    return state
+
+
+def _role_state(path, fresh=False):
+    return _fresh_role_state(path) if fresh else _extract_role_state(path)
+
+
+def _fresh_role_state(path):
+    # Run the same extractor with a fresh import of the parser.
     script = r"""
 import json
 import sys
@@ -214,48 +264,8 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from pbz import tmdl
 
-path = Path(sys.argv[2])
-text = path.read_bytes().decode("utf-8")
-doc = tmdl.parse(str(path), text)
-state = {key: {} for key in (
-    "perms", "filters", "filters_raw", "parents", "annotations", "described", "fenced",
-    "counts", "child_counts",
-)}
-for node in doc.nodes:
-    if node.kind != "tablePermission":
-        continue
-    name = node.name
-    state["counts"][name] = state["counts"].get(name, 0) + 1
-    if "metadataPermission" in node.props:
-        state["perms"][name + "|"] = node.props.get("metadataPermission")
-    for child in node.children:
-        if child.kind == "columnPermission":
-            key = name + "|" + child.name
-            state["perms"][key] = child.props.get("metadataPermission")
-            state["child_counts"][key] = state["child_counts"].get(key, 0) + 1
-    state["filters"][name] = (
-        " ".join(text[node.expr.start:node.expr.end].split()) if node.expr else None
-    )
-    state["filters_raw"][name] = (
-        text[node.expr.start:node.expr.end] if node.expr else None
-    )
-    state["parents"][name] = (
-        node.parent.name if node.parent and node.parent.kind == "role" else None
-    )
-    state["annotations"][name] = [
-        child.name + "=" + " ".join(
-            text[region.start:region.end].split()
-        )
-        for child in node.children if child.kind == "annotation"
-        for region in doc.regions_for(child) if region.prop == "value"
-    ]
-    state["described"][name] = any(
-        region.prop == "description" for region in doc.regions_for(node)
-    )
-    declaration = doc.lines[node.line][1]
-    state["fenced"][name] = declaration.partition("=")[2].lstrip().startswith("```")
-print(json.dumps(state))
-"""
+""" + getsource(_extract_role_state) + "\nprint(json.dumps(_extract_role_state(sys.argv[2])))"
+
     def text(stream):
         if stream is None:
             return ""
@@ -285,7 +295,7 @@ class RoleStateSupervisionTests(unittest.TestCase):
                                             stderr=b"partial-err")
         with patch.object(subprocess, "run", side_effect=expired) as run:
             with self.assertRaises(AssertionError) as caught:
-                _role_state("synthetic/Limited.tmdl")
+                _fresh_role_state("synthetic/Limited.tmdl")
         self.assertEqual(run.call_args.kwargs.get("timeout"), 30)
         self.assertTrue(run.call_args.kwargs.get("capture_output"))
         for detail in ("synthetic/Limited.tmdl", "timed out", "partial-out", "partial-err"):
@@ -295,7 +305,7 @@ class RoleStateSupervisionTests(unittest.TestCase):
         done = subprocess.CompletedProcess(["python"], 3, b"parser-out", b"parser-err")
         with patch.object(subprocess, "run", return_value=done) as run:
             with self.assertRaises(AssertionError) as caught:
-                _role_state("synthetic/Limited.tmdl")
+                _fresh_role_state("synthetic/Limited.tmdl")
         self.assertEqual(run.call_args.kwargs.get("timeout"), 30)
         self.assertTrue(run.call_args.kwargs.get("capture_output"))
         for detail in ("synthetic/Limited.tmdl", "return code 3", "parser-out", "parser-err"):
@@ -368,8 +378,9 @@ class RoleFilterPermissionTests(unittest.TestCase):
         fixture = self._project()
         dax = '[Segment] = "Retail  East"'
         self._filter(fixture, dax)
-        self._assert_state(fixture[2], {}, '[Segment] = "Retail East"',
-                           exact_dax=dax)
+        state = self._assert_state(fixture[2], {}, '[Segment] = "Retail East"',
+                                   exact_dax=dax)
+        self.assertEqual(state, _role_state(fixture[2], fresh=True))
         text = fixture[2].read_text(encoding="utf-8")
         fixture[2].write_text(text.replace("Retail  East", "Retail East"),
                               encoding="utf-8")
@@ -954,7 +965,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
     def test_29_var_body_set_then_remove_refused(self):
         fixture = self._project(self.ROLE + self.COMBINED)
         path = fixture[2]
-        perms = _role_state(path)["perms"]
+        perms = _role_state(path, fresh=True)["perms"]
         self._filter(fixture, "VAR allowed = TRUE()\nRETURN allowed")
         self._assert_state(path, perms, "VAR allowed = TRUE() RETURN allowed")
         self._refused(fixture, None)
