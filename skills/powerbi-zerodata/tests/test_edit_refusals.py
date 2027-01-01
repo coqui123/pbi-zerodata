@@ -396,11 +396,8 @@ class RefusalOracleWitnessTests(unittest.TestCase):
                 self.ledger.write_bytes(b"modified!")
 
 
-class EditRefusalTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = tmp.name
+class _EditWorkspaceFixture:
+    def _init_workspace(self, root):
         self.ws = common.Workspace(root)
         self.ws.private = os.path.join(root, "private")
         os.makedirs(self.ws.private)
@@ -413,6 +410,45 @@ class EditRefusalTests(unittest.TestCase):
         _write(os.path.join(self.project.mirror_report, "definition", "report.json"), "{}\n")
         self.model = tmdl.load_model(mdef)
         self.before = _bytes(self.ws.mirror)
+
+    def _fenced_fixture(self, eol, target_fenced=True, fence_style="flat", description_gap=""):
+        mdef = os.path.join(self.project.mirror_model, "definition")
+        def block(name, fenced):
+            if not fenced:
+                declaration = f"\tmeasure {name} = 1\n"
+            elif fence_style == "property":
+                declaration = (f"\tmeasure {name}\n"
+                               "\t\tfilterExpression = ```\n\t\t\t1\n\t\t```\n")
+            else:
+                expr = ("```\n1\n```suffix\n\t```" if fence_style == "flat"
+                        else "```\n\t\t1\n\t\t```")
+                declaration = f"\tmeasure {name} = {expr}\n"
+            return (f"\t/// {name} description\n{description_gap}{declaration}"
+                    f"\t\tformatString: {name}\n"
+                    f"\t\tannotation Note = {name}\n\n").replace("\n", eol)
+        before, target, after = block("Before", True), block("Target", target_fenced), block("After", True)
+        path = os.path.join(mdef, "tables", "Sales.tmdl")
+        _write(path, "table Sales" + eol + eol + before + target + after)
+        _write(os.path.join(mdef, "tables", "Destination.tmdl"), "table Destination" + eol + eol)
+        _write(os.path.join(mdef, "model.tmdl"), MODEL + "ref table Destination\n")
+        _write(os.path.join(self.project.mirror_report, "definition.pbir"),
+               json.dumps({"datasetReference": {"byPath": {"path": "../Mini.SemanticModel"}}}))
+        _write(os.path.join(self.project.mirror_report, "definition", "pages", "p1", "page.json"),
+               json.dumps({"name": "p1", "displayName": "Synthetic"}))
+        visual = {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": name}}}
+            for name in ("Before", "After")
+        ]}}}}}
+        _write(os.path.join(self.project.mirror_report, "definition", "pages", "p1", "visuals", "v1", "visual.json"),
+               json.dumps(visual))
+        return path, before.encode(), target.encode(), after.encode()
+
+
+class EditRefusalTests(_EditWorkspaceFixture, unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._init_workspace(tmp.name)
 
     def _refuse(self, fn):
         with _refusal_guard(self.ws):
@@ -459,105 +495,6 @@ class EditRefusalTests(unittest.TestCase):
         reopened = common.Project(self.ws, "Mini")
         self.assertEqual(os.listdir(os.path.join(reopened.mirror_model, "definition", "tables")), ["Accounts.tmdl"])
         self.assertEqual(set(tmdl.load_model(mdef).tables), {"Accounts"})
-
-    def _fenced_fixture(self, eol, target_fenced=True, fence_style="flat", description_gap=""):
-        mdef = os.path.join(self.project.mirror_model, "definition")
-        def block(name, fenced):
-            if not fenced:
-                declaration = f"\tmeasure {name} = 1\n"
-            elif fence_style == "property":
-                declaration = (f"\tmeasure {name}\n"
-                               "\t\tfilterExpression = ```\n\t\t\t1\n\t\t```\n")
-            else:
-                expr = ("```\n1\n```suffix\n\t```" if fence_style == "flat"
-                        else "```\n\t\t1\n\t\t```")
-                declaration = f"\tmeasure {name} = {expr}\n"
-            return (f"\t/// {name} description\n{description_gap}{declaration}"
-                    f"\t\tformatString: {name}\n"
-                    f"\t\tannotation Note = {name}\n\n").replace("\n", eol)
-        before, target, after = block("Before", True), block("Target", target_fenced), block("After", True)
-        path = os.path.join(mdef, "tables", "Sales.tmdl")
-        _write(path, "table Sales" + eol + eol + before + target + after)
-        _write(os.path.join(mdef, "tables", "Destination.tmdl"), "table Destination" + eol + eol)
-        _write(os.path.join(mdef, "model.tmdl"), MODEL + "ref table Destination\n")
-        _write(os.path.join(self.project.mirror_report, "definition.pbir"),
-               json.dumps({"datasetReference": {"byPath": {"path": "../Mini.SemanticModel"}}}))
-        _write(os.path.join(self.project.mirror_report, "definition", "pages", "p1", "page.json"),
-               json.dumps({"name": "p1", "displayName": "Synthetic"}))
-        visual = {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"projections": [
-            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": name}}}
-            for name in ("Before", "After")
-        ]}}}}}
-        _write(os.path.join(self.project.mirror_report, "definition", "pages", "p1", "visuals", "v1", "visual.json"),
-               json.dumps(visual))
-        return path, before.encode(), target.encode(), after.encode()
-
-    def test_fenced_siblings_are_disjoint_for_move_delete_and_property_edit(self):
-        for eol in ("\n", "\r\n"):
-            for fence_style in ("flat", "indented", "property"):
-                for fenced in (False, True):
-                    for action in ("move", "delete", "property"):
-                        with self.subTest(eol=repr(eol), fence_style=fence_style, target_fenced=fenced, action=action):
-                            self._check_fenced_edit(eol, fenced, action, fence_style)
-
-    def test_fenced_description_across_blank_line_moves_and_deletes_with_target(self):
-        for eol in ("\n", "\r\n"):
-            for action in ("move", "delete"):
-                with self.subTest(eol=repr(eol), action=action):
-                    self._check_fenced_edit(eol, True, action, description_gap="\n")
-
-    def _check_fenced_edit(self, eol, fenced, action, fence_style="flat", description_gap=""):
-        self.setUp()  # fresh managed workspace per matrix combination
-        path, before, target, after = self._fenced_fixture(eol, fenced, fence_style, description_gap)
-        original = common.read_checked(path, root=self.ws.mirror)
-        model = tmdl.load_model(os.path.dirname(os.path.dirname(path)))
-        doc = model.docs["tables/Sales.tmdl"]
-        self.assertFalse(doc.unclosed_fence)
-        node = model.measure("Target").node
-        if fenced and fence_style == "property":
-            self.assertTrue(any(r.prop == "filterExpression" and r.node is node
-                                for r in doc.regions_for(node)))
-        if fenced and fence_style == "indented":
-            closing = [line for line in target.decode().splitlines() if line.strip() == "```"]
-            self.assertEqual(closing, ["\t\t```"])
-        self.assertEqual(doc.text[slice(*tmdl.block_span(doc, node))].encode(), target)
-        if action == "move":
-            move.move_measure(self.ws, self.project, "Target", "Destination")
-            dest = os.path.join(os.path.dirname(path), "Destination.tmdl")
-            moved = common.read_checked(dest, root=self.ws.mirror)
-            # Empty destination tables get a literal LF separator before the preserved block.
-            self.assertEqual(moved, ("table Destination" + eol + eol + "\n").encode() + target)
-        elif action == "delete":
-            result = unused.remove(self.ws, self.project, only=["measure"])
-            self.assertEqual(result["removed"], ["measure [Target]"])
-            # Each subcase needs its own restore-point timestamp directory.
-            shutil.rmtree(os.path.join(self.ws.mirror, unused.TRASH))
-        else:
-            props.run(self.ws, self.project, "[Target]", ["formatString=Changed"])
-        changed = common.read_checked(path, root=self.ws.mirror)
-        self.assertEqual(changed.count(before), 1)
-        self.assertEqual(changed.count(after), 1)
-        expected = (original.replace(target, target.replace(b"formatString: Target", b"formatString: Changed"))
-                    if action == "property" else original.replace(target, b""))
-        self.assertEqual(changed, expected)
-        updated = tmdl.load_model(os.path.dirname(os.path.dirname(path)))
-        after_node = updated.measure("After").node
-        updated_doc = updated.docs[after_node.file]
-        descriptions = [updated_doc.text[r.start:r.end] for r in updated_doc.regions_for(after_node)
-                        if r.prop == "description"]
-        self.assertEqual(descriptions, [" After description"])
-
-    def test_property_insert_at_unterminated_eof_preserves_eol(self):
-        from pbz.tokens import apply_edits
-        for prefix, eol in (("table T\r\n", "\r\n"), ("table T\n", "\n"),
-                            ("table T\n\r\n", "\r\n"), ("table T\r\n\n", "\n"), ("", "\n")):
-            with self.subTest(prefix=repr(prefix)):
-                text = prefix + "\tmeasure M = 7"
-                doc = tmdl.parse("tables/T.tmdl", text)
-                node = next(n for n in doc.nodes if n.kind == "measure")
-                result = apply_edits(text, tmdl.prop_edit(doc, node, "displayFolder", "KPIs"))
-                self.assertEqual(result.encode(),
-                                 (text + eol + "\t\tdisplayFolder: KPIs" + eol).encode())
 
     def test_pending_description_before_sibling_property_does_not_expand_target_span(self):
         for eol in ("\n", "\r\n"):
@@ -664,15 +601,6 @@ class EditRefusalTests(unittest.TestCase):
         self.assertEqual(err.code, "REFUSED")
         self.assertEqual(err.detail, "unclosed TMDL expression fence")
 
-    def test_block_span_requires_parser_span_but_accepts_first_parsed_node(self):
-        text = "function F = 1\n"
-        doc = tmdl.parse("functions.tmdl", text)
-        self.assertEqual(tmdl.block_span(doc, doc.nodes[0]), (0, len(text)))
-        with self.assertRaises(PbzError) as caught:
-            tmdl.block_span(doc, tmdl.Node("function", "F", 0, 0))
-        self.assertEqual(caught.exception.code, "REFUSED")
-        self.assertEqual(caught.exception.detail, "node has no parser span")
-
     def test_unclosed_fence_allows_parse_and_load_but_refuses_block_span(self):
         path, *_ = self._fenced_fixture("\r\n")
         text = "table Sales\r\n\tmeasure Target = ```\r\n1\r\n\tmeasure After = 2\r\n"
@@ -703,18 +631,6 @@ class EditRefusalTests(unittest.TestCase):
             err = self._refuse(action)
             self.assertEqual(err.code, "REFUSED")
             self.assertEqual(err.detail, "unclosed TMDL expression fence")
-
-    def test_fenced_block_at_eof_includes_properties_and_children(self):
-        for eol in ("\n", "\r\n"):
-            text = ("table Sales\n\tmeasure Target = ```\n1\n```suffix\n\t```\n"
-                    "\t\tformatString: Target\n\t\tannotation Note = Target\n\n").replace("\n", eol)
-            doc = tmdl.parse("tables/Sales.tmdl", text)
-            node = next(n for n in doc.nodes if n.kind == "measure")
-            start, end = tmdl.block_span(doc, node)
-            self.assertEqual(start, len("table Sales" + eol))
-            self.assertEqual(end, len(text))
-            self.assertEqual(node.props["formatString"], "Target")
-            self.assertEqual([child.kind for child in node.children], ["annotation"])
 
     def test_top_n_and_ranking_refuse(self):
         # T39-9: pin code and exact detail for every case; each substring ban
@@ -815,6 +731,98 @@ class EditRefusalTests(unittest.TestCase):
             self.assertEqual(filters.literal("0.1234567890123456789012345678", "decimal"),
                              "0.1234567890123456789012345678M")
             self.assertEqual(filters.literal("12345678901234567890.5", "currency"), "12345678901234567890.5M")
+
+
+class EditRefusalWithoutSetupTests(_EditWorkspaceFixture, unittest.TestCase):
+    def test_fenced_siblings_are_disjoint_for_move_delete_and_property_edit(self):
+        for eol in ("\n", "\r\n"):
+            for fence_style in ("flat", "indented", "property"):
+                for fenced in (False, True):
+                    for action in ("move", "delete", "property"):
+                        with self.subTest(eol=repr(eol), fence_style=fence_style, target_fenced=fenced, action=action):
+                            self._check_fenced_edit(eol, fenced, action, fence_style)
+
+    def test_fenced_description_across_blank_line_moves_and_deletes_with_target(self):
+        for eol in ("\n", "\r\n"):
+            for action in ("move", "delete"):
+                with self.subTest(eol=repr(eol), action=action):
+                    self._check_fenced_edit(eol, True, action, description_gap="\n")
+
+    def _check_fenced_edit(self, eol, fenced, action, fence_style="flat", description_gap=""):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._init_workspace(tmp.name)
+        path, before, target, after = self._fenced_fixture(eol, fenced, fence_style, description_gap)
+        original = common.read_checked(path, root=self.ws.mirror)
+        model = tmdl.load_model(os.path.dirname(os.path.dirname(path)))
+        doc = model.docs["tables/Sales.tmdl"]
+        self.assertFalse(doc.unclosed_fence)
+        node = model.measure("Target").node
+        if fenced and fence_style == "property":
+            self.assertTrue(any(r.prop == "filterExpression" and r.node is node
+                                for r in doc.regions_for(node)))
+        if fenced and fence_style == "indented":
+            closing = [line for line in target.decode().splitlines() if line.strip() == "```"]
+            self.assertEqual(closing, ["\t\t```"])
+        self.assertEqual(doc.text[slice(*tmdl.block_span(doc, node))].encode(), target)
+        if action == "move":
+            move.move_measure(self.ws, self.project, "Target", "Destination")
+            dest = os.path.join(os.path.dirname(path), "Destination.tmdl")
+            moved = common.read_checked(dest, root=self.ws.mirror)
+            # Empty destination tables get a literal LF separator before the preserved block.
+            self.assertEqual(moved, ("table Destination" + eol + eol + "\n").encode() + target)
+        elif action == "delete":
+            result = unused.remove(self.ws, self.project, only=["measure"])
+            self.assertEqual(result["removed"], ["measure [Target]"])
+            # Each subcase needs its own restore-point timestamp directory.
+            shutil.rmtree(os.path.join(self.ws.mirror, unused.TRASH))
+        else:
+            props.run(self.ws, self.project, "[Target]", ["formatString=Changed"])
+        changed = common.read_checked(path, root=self.ws.mirror)
+        self.assertEqual(changed.count(before), 1)
+        self.assertEqual(changed.count(after), 1)
+        expected = (original.replace(target, target.replace(b"formatString: Target", b"formatString: Changed"))
+                    if action == "property" else original.replace(target, b""))
+        self.assertEqual(changed, expected)
+        updated = tmdl.load_model(os.path.dirname(os.path.dirname(path)))
+        after_node = updated.measure("After").node
+        updated_doc = updated.docs[after_node.file]
+        descriptions = [updated_doc.text[r.start:r.end] for r in updated_doc.regions_for(after_node)
+                        if r.prop == "description"]
+        self.assertEqual(descriptions, [" After description"])
+
+    def test_property_insert_at_unterminated_eof_preserves_eol(self):
+        from pbz.tokens import apply_edits
+        for prefix, eol in (("table T\r\n", "\r\n"), ("table T\n", "\n"),
+                            ("table T\n\r\n", "\r\n"), ("table T\r\n\n", "\n"), ("", "\n")):
+            with self.subTest(prefix=repr(prefix)):
+                text = prefix + "\tmeasure M = 7"
+                doc = tmdl.parse("tables/T.tmdl", text)
+                node = next(n for n in doc.nodes if n.kind == "measure")
+                result = apply_edits(text, tmdl.prop_edit(doc, node, "displayFolder", "KPIs"))
+                self.assertEqual(result.encode(),
+                                 (text + eol + "\t\tdisplayFolder: KPIs" + eol).encode())
+
+    def test_block_span_requires_parser_span_but_accepts_first_parsed_node(self):
+        text = "function F = 1\n"
+        doc = tmdl.parse("functions.tmdl", text)
+        self.assertEqual(tmdl.block_span(doc, doc.nodes[0]), (0, len(text)))
+        with self.assertRaises(PbzError) as caught:
+            tmdl.block_span(doc, tmdl.Node("function", "F", 0, 0))
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(caught.exception.detail, "node has no parser span")
+
+    def test_fenced_block_at_eof_includes_properties_and_children(self):
+        for eol in ("\n", "\r\n"):
+            text = ("table Sales\n\tmeasure Target = ```\n1\n```suffix\n\t```\n"
+                    "\t\tformatString: Target\n\t\tannotation Note = Target\n\n").replace("\n", eol)
+            doc = tmdl.parse("tables/Sales.tmdl", text)
+            node = next(n for n in doc.nodes if n.kind == "measure")
+            start, end = tmdl.block_span(doc, node)
+            self.assertEqual(start, len("table Sales" + eol))
+            self.assertEqual(end, len(text))
+            self.assertEqual(node.props["formatString"], "Target")
+            self.assertEqual([child.kind for child in node.children], ["annotation"])
 
     def test_opposing_relationship_flags(self):
         parser = cli.argument_parser()
