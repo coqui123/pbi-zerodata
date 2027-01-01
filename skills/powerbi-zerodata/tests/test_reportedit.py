@@ -191,8 +191,9 @@ def _bookmarks(ctx):
     g = usage.build(ws, project)
     bk = next((o for o in g.report_objects if o["kind"] == "bookmark" and o.get("name") == "Chart only"), {})
     check(bk.get("referenced"), f"a bookmark a button points at counts as referenced: {bk}")
-    check(not [f for f in pbircheck.run(project.mirror_report) if f["severity"] == "error"],
-          f"authored report fails checks: {pbircheck.run(project.mirror_report)}")
+    findings = pbircheck.run(project.mirror_report)
+    check(not [f for f in findings if f["severity"] == "error"],
+          f"authored report fails checks: {findings}")
     author.link(ws, project, pg, btn["id"], to_page="Detail")
     bp = os.path.join(ws.mirror, btn["files"][0])
     doc = _load_json(bp)
