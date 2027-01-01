@@ -325,6 +325,36 @@ class ImageAtomicTests(unittest.TestCase):
         report = Path(images._report_json(project.mirror_report))
         self.assertEqual(set(images.registered(report.read_text(encoding="utf-8"))), {item})
 
+    def test_remove_failure_restores_registration_and_pending_image(self):
+        from pbz import mirror_txn
+
+        ws, project, png = self._project(visual='{"name": "v1"}')
+        pending = Path(images._pending_dir(ws, project))
+        orphan = pending / "orphan.png"
+        _write(orphan, b"ORPHAN-BYTES")
+        item = images.add(ws, project, png)["item"]
+        staged = pending / item
+        report = Path(images._report_json(project.mirror_report))
+        self.assertIn(item, images.registered(report.read_text(encoding="utf-8")))
+        self.assertEqual(staged.read_bytes(), PNG)
+        before = self._maps(ws, project)
+        at_fault = []
+        real = mirror_txn.mark_applied
+
+        def interrupt(path, after):
+            if Path(path) == staged and after is None and not at_fault:
+                at_fault.append((staged.exists(), images.registered(report.read_text(encoding="utf-8")),
+                                 orphan.read_bytes()))
+                raise OSError("injected failure after pending deletion")
+            return real(path, after)
+
+        with patch.object(mirror_txn, "mark_applied", interrupt), self.assertRaises(PbzError) as caught:
+            images.remove(ws, project, item)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(at_fault, [(False, {}, b"ORPHAN-BYTES")])
+        self.assertEqual(self._maps(ws, project), before)
+        self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
+
     def test_image_add_remove_preserves_pending_orphan(self):
         ws, project, png = self._project(report='{"settings": {"useStylableVisualContainerHeader": true}}',
                                          visual='{"name": "v1"}')
@@ -350,6 +380,50 @@ class ImageAtomicTests(unittest.TestCase):
         del after[report_key]
         self.assertEqual(after, before)
 
+
+
+class T206WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_images_atomic.py": {
+                "test_remove_failure_restores_registration_and_pending_image": (
+                    'images.remove',
+                    'images.registered',
+                    '_maps',
+                ),
+            },
+            "test_a11y_atomic.py": {
+                "test_phone_layout_creation_and_update_roll_back": (
+                    'a11y.mobile',
+                    'mobile.json',
+                    '_bytes',
+                ),
+            },
+            "test_style_atomic.py": {
+                "test_canvas_all_refuses_later_malformed_page": (
+                    'style.run_canvas',
+                    'all_=True',
+                    'REFUSED',
+                ),
+                "test_canvas_all_later_write_rolls_back": (
+                    'style.run_canvas',
+                    'all_=True',
+                    '_bytes',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
 
 if __name__ == "__main__":
     unittest.main()

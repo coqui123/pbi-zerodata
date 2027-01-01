@@ -7,6 +7,7 @@ Run: python tests/test_unused_atomic.py
 """
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 import sys
@@ -384,6 +385,50 @@ class UnusedAtomicTests(unittest.TestCase):
             result = unused.restore(ws, project, out["restore_point"])
         self.assertEqual(result["result"], "CONFLICT")
         self.assertEqual(_bytes(ws.mirror), changed)
+
+    def test_existing_restore_history_survives_failure_and_dry_run(self):
+        ws, project = self._project()
+        original = _bytes(ws.mirror)
+        with patch.object(unused.dt, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 1, 0, 0, 0)
+            removed = unused.remove(ws, project, only=["measure"])
+        self.assertEqual(removed["result"], "REMOVED")
+        before = _bytes(ws.mirror)
+        self.assertNotEqual(before, original)
+        manifests = set(Path(ws.mirror, ".pbz-trash").rglob("manifest.json"))
+        self.assertTrue(manifests)
+
+        dry = unused.remove(ws, project, only=["table"], dry_run=True)
+        self.assertEqual(dry["result"], "DRY_RUN")
+        self.assertEqual(_bytes(ws.mirror), before)
+
+        real = common.write_text
+        at_fault = []
+
+        def interrupt(path, *args, **kwargs):
+            if Path(path).name == "manifest.json" and Path(path) not in manifests:
+                at_fault.append(_bytes(ws.mirror))
+                raise OSError("injected new restore manifest failure")
+            return real(path, *args, **kwargs)
+
+        with (patch.object(unused.dt, "datetime") as clock,
+              patch.object(common, "write_text", interrupt),
+              self.assertRaises(PbzError) as caught):
+            clock.now.return_value = datetime(2026, 1, 1, 0, 0, 1)
+            unused.remove(ws, project, only=["table"])
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(at_fault)
+        orphan = os.path.relpath(Path(project.mirror_model, "definition", "tables", "Orphan.tmdl"),
+                                 ws.mirror)
+        self.assertIn(orphan, before)
+        self.assertNotEqual(at_fault[0].get(orphan), before[orphan])
+        self.assertEqual(_bytes(ws.mirror), before)
+
+        restored = unused.restore(ws, project, removed["restore_point"])
+        self.assertEqual(restored["result"], "RESTORED")
+        payload = {rel: data for rel, data in _bytes(ws.mirror).items()
+                   if Path(rel).parts[0] != ".pbz-trash"}
+        self.assertEqual(payload, original)
 
     def test_dry_run_writes_nothing(self):
         ws, project = self._project()
@@ -2047,6 +2092,33 @@ class T310T079WitnessTests(unittest.TestCase):
             for node in ast.walk(tree)
         )
         self.assertGreaterEqual(skips, 7)
+
+
+
+class T074WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_unused_atomic.py": {
+                "test_existing_restore_history_survives_failure_and_dry_run": (
+                    'unused.remove',
+                    'unused.restore',
+                    'dry_run=True',
+                    '_bytes',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
 
 
 if __name__ == "__main__":
