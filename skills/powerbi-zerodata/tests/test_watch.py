@@ -735,7 +735,13 @@ class TestWatch(unittest.TestCase):
         oracle = _dir_snapshot(self.ws.private)
         walks.clear()
         ws_before = _dir_snapshot(self.root)
-        priv_before = _dir_snapshot(self.ws.private)
+        prefix = os.path.relpath(self.ws.private, self.root) + os.sep
+
+        def _private_snapshot(snapshot):
+            return {p[len(prefix):]: data for p, data in snapshot.items()
+                    if p.startswith(prefix) and p != prefix}
+
+        priv_before = _private_snapshot(ws_before)
 
         buf_out, buf_err = io.StringIO(), io.StringIO()
         with redirect_stdout(buf_out), redirect_stderr(buf_err), \
@@ -745,13 +751,12 @@ class TestWatch(unittest.TestCase):
 
         # Take after-snapshot immediately after watch.run()
         ws_after = _dir_snapshot(self.root)
-        priv_after = _dir_snapshot(self.ws.private)
+        priv_after = _private_snapshot(ws_after)
 
         # 1. Zero persistent file creations, deletions, or modifications
         self.assertEqual(ws_before, ws_after)
         self.assertEqual(priv_before, priv_after)
 
-        prefix = os.path.relpath(self.ws.private, self.root) + os.sep
         self.assertEqual({p[len(prefix):]: data for p, data in ws_before.items()
                           if p.startswith(prefix) and p != prefix}, oracle)
 
