@@ -285,5 +285,45 @@ class T185WitnessTests(unittest.TestCase):
                     for marker in markers:
                         self.assertIn(marker, body)
 
+
+class T187WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_author_atomic.py": {
+                "test_author_retries_after_rollback": (
+                    '_add_operation',
+                    'add_page',
+                    'add_visual',
+                    '_WriteFault',
+                ),
+            },
+            "test_bookmarks_atomic.py": {
+                "test_bookmark_retries_after_rollback": (
+                    'bookmarks.add',
+                    'bookmarks.remove',
+                    '_assert_rollback',
+                ),
+            },
+            "test_bpafix_atomic.py": {
+                "test_fix_retries_after_rollback": (
+                    'fix.run',
+                    'dry_run=True',
+                    '_second_write_failure',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
 if __name__ == "__main__":
     unittest.main()
