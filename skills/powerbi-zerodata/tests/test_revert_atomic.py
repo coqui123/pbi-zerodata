@@ -294,6 +294,86 @@ class RevertAtomicTests(unittest.TestCase):
         _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
                                      ws=self.ws, project=self.project)
 
+    def test_mixed_create_replace_delete_revert_rolls_back(self):
+        deleted = Path(self.paths[0])
+        deleted.unlink()
+        modified = Path(self.paths[1])
+        added = Path(self.project.mirror_model) / "definition" / "tables" / "Added.tmdl"
+        added.write_bytes(b"table Added\n")
+        targets = {deleted, modified, added}
+        root = Path(self.ws.mirror)
+        before = file_map(root)
+        old_modified = modified.read_bytes()
+        old_added = added.read_bytes()
+        real_mark = mirror_txn.mark_applied
+
+        def run(fail_after=None):
+            mutations = []
+            fired = []
+
+            def record(operation, real, target, *args, **kwargs):
+                result = real(*args, **kwargs)
+                if target in targets and not fired:
+                    mutations.append((operation, target))
+                return result
+
+            real_replace, real_rename = os.replace, os.rename
+            real_remove, real_unlink = os.remove, os.unlink
+
+            def replace(source, destination, **kwargs):
+                return record("replace", real_replace, Path(destination), source, destination, **kwargs)
+
+            def rename(source, destination, **kwargs):
+                return record("rename", real_rename, Path(destination), source, destination, **kwargs)
+
+            def remove(path, **kwargs):
+                return record("delete", real_remove, Path(path), path, **kwargs)
+
+            def unlink(path, **kwargs):
+                return record("delete", real_unlink, Path(path), path, **kwargs)
+
+            def mark(path, data):
+                real_mark(path, data)
+                target = Path(path)
+                if target in targets and len(mutations) == fail_after and not fired:
+                    self.assertEqual(mutations[-1][1], target)
+                    self.assertEqual(target.read_bytes() if target.exists() else None, data)
+                    fired.append(target)
+                    raise OSError("injected after revert mutation")
+
+            with patch("os.replace", replace), patch("os.rename", rename), \
+                 patch("os.remove", remove), patch("os.unlink", unlink), \
+                 patch.object(mirror_txn, "mark_applied", mark):
+                if fail_after is None:
+                    self.assertEqual(mirror.revert(self.ws, self.project)["result"], "REVERTED")
+                else:
+                    with self.assertRaises(common.PbzError) as caught:
+                        mirror.revert(self.ws, self.project)
+                    self.assertEqual(caught.exception.code, "FAILED")
+                    self.assertEqual(len(fired), 1)
+                    self.assertEqual(len(mutations), fail_after)
+            return mutations
+
+        control = run()
+        self.assertEqual(len(control), 3)
+        self.assertEqual({target for _, target in control}, targets)
+        self.assertIn(("delete", added), control)
+        self.assertEqual(file_map(root), self.baseline)
+        self.assertFalse(added.exists())
+
+        deleted.unlink()
+        modified.write_bytes(old_modified)
+        added.write_bytes(old_added)
+        self.assertEqual(file_map(root), before)
+        for count in range(1, len(control) + 1):
+            with self.subTest(mutations_before_fault=count):
+                run(fail_after=count)
+                self.assertEqual(file_map(root), before)
+                self.assertFalse(deleted.exists())
+                self.assertEqual(added.read_bytes(), old_added)
+                _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                             ws=self.ws, project=self.project)
+
     def test_transaction_artifact_audit(self):
         before = file_map(self.ws.mirror)
         real_replace = os.replace
