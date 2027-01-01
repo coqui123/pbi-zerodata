@@ -158,6 +158,16 @@ class BpaFixAtomicTests(unittest.TestCase):
             with self.subTest(table=table, column=column):
                 self.assertEqual(model.table(table).columns[column].node.prop("summarizeBy"), "none")
 
+    def test_fix_retries_after_rollback(self):
+        plan = fix.run(self.ws, self.project, [self.rule], dry_run=True)
+        self.assertEqual(plan["result"], "DRY_RUN")
+        self._second_write_failure(persistent=False)
+        self.assertEqual(fix.run(self.ws, self.project, [self.rule], dry_run=True), plan)
+        result = fix.run(self.ws, self.project, [self.rule])
+        self.assertEqual(result["result"], "FIXED")
+        self.assertEqual(result["files"], plan["files"])
+        self.assertEqual(fix.run(self.ws, self.project, [self.rule], dry_run=True)["files"], [])
+
     def test_unreadable_target_refuses_before_write(self):
         before = file_map(self.project.mirror_model)
         def wrapped(path):

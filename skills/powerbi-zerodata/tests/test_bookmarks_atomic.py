@@ -295,6 +295,19 @@ class BookmarkAtomicTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in after_remove.items() if k != meta_rel},
                          {k: v for k, v in before.items() if k != meta_rel})
 
+    def test_bookmark_retries_after_rollback(self):
+        ws, project = self._project(meta=None)
+        add = lambda: bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
+        self._assert_rollback(ws, "add", 2, "meta-absent", add, name="bookmarks.json")
+        added = add()
+        remove = lambda: bookmarks.remove(ws, project, "Shown")
+        self._assert_rollback(ws, "remove", 1, "single-bookmark", remove, name="bookmarks.json")
+        removed = remove()
+        self.assertEqual(removed["name"], added["name"])
+        meta = Path(project.mirror_report, "definition", "bookmarks", "bookmarks.json")
+        self.assertEqual(json.loads(meta.read_bytes())["items"], [])
+        self.assertFalse(meta.with_name(added["name"] + ".bookmark.json").exists())
+
     def test_add_suppresses_data_capture(self):
         ws, project = self._project()
         out = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])

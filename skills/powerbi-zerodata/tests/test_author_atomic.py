@@ -262,6 +262,23 @@ class AuthorAtomicTests(unittest.TestCase):
         self.assertEqual(changed, {os.path.relpath(path, ws.mirror) for path in expected})
         self.assertEqual(changed, {os.path.normpath(rel) for rel in result["files"]})
 
+    def test_author_retries_after_rollback(self):
+        for operation, prestate in (("add_page", "page-existing"), ("add_visual", "public-contract")):
+            with self.subTest(operation=operation):
+                ws, project = self._project()
+                before = _bytes(ws.mirror)
+                fault = _WriteFault(at=2, persistent=False, record=(operation, prestate))
+                with patch.object(common, "write_text", fault), self.assertRaises(PbzError) as caught:
+                    self._add_operation(operation, ws, project)
+                self.assertEqual(caught.exception.code, "FAILED")
+                self._assert_fired(fault, 2)
+                self.assertEqual(_bytes(ws.mirror), before)
+                result = self._add_operation(operation, ws, project)
+                files = [Path(ws.mirror, rel) for rel in result["files"]]
+                self.assertEqual(len(files), 2)
+                self.assertTrue(all(path.is_file() for path in files))
+                self._assert_changed_paths(ws, before, result, *files)
+
     def test_page_fail_once_rolls_back(self):
         self._assert_rollback("add_page", 1, "page-existing", mode="fail-once")
 
