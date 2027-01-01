@@ -277,7 +277,9 @@ class TokenMap:
         tok = f"«{safe}#{n}»"
         rec["label"] = label
         self.data["tokens"][tok] = rec
-        self._hmac_indexes.clear()
+        indexes = self.__dict__.get("_hmac_indexes")
+        if indexes is not None:
+            indexes.clear()
         self.data["keys"][key] = tok
         self.dirty = True
         return tok
@@ -321,10 +323,11 @@ class TokenMap:
     def find_by_hmac(self, key: bytes, label: str, digest: str) -> str | None:
         """Find the first matching literal. Existing lookup fields are immutable after indexing."""
         cache_key = (label, sha(key))
-        state = self._hmac_indexes.get(cache_key)
+        indexes = self.__dict__.setdefault("_hmac_indexes", {})
+        state = indexes.get(cache_key)
         if state is None:
             state = ({}, enumerate(self.data["tokens"].items()), None)
-            self._hmac_indexes[cache_key] = state
+            indexes[cache_key] = state
         matches, records, failed = state
         # The scan pauses on failure, so all indexed hits precede that record.
         if digest in matches:
@@ -332,7 +335,7 @@ class TokenMap:
         if failed is not None:
             pos, tok, rec = failed
             actual = dpapi.hmac_hex(key, rec.get("value"))
-            self._hmac_indexes[cache_key] = (matches, records, None)
+            indexes[cache_key] = (matches, records, None)
             matches.setdefault(actual, (pos, tok))
             if actual == digest:
                 return tok
@@ -342,7 +345,7 @@ class TokenMap:
             try:
                 actual = dpapi.hmac_hex(key, rec.get("value"))
             except Exception:
-                self._hmac_indexes[cache_key] = (matches, records, (pos, tok, rec))
+                indexes[cache_key] = (matches, records, (pos, tok, rec))
                 raise
             matches.setdefault(actual, (pos, tok))
             if actual == digest:

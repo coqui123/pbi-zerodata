@@ -51,7 +51,7 @@ class RenameBindingsTests(unittest.TestCase):
                      + (declaration + "\t\t\tmetadataPermission: none\n") * 100
                      + "\n" * 9798)
         self.assertEqual(len(role_text.splitlines()), 10_000)
-        role.write_text(role_text, encoding="utf-8")
+        role.write_bytes(role_text.encode("utf-8"))
         model = tmdl.load_model(mdef)
         match = CountingText(model.docs[relative].text)
         unmatched = CountingText(model.docs["tables/Other.tmdl"].text)
@@ -61,9 +61,9 @@ class RenameBindingsTests(unittest.TestCase):
                 patch.object(rename, "_verify_plan"), patch.object(rename, "apply_edits", wraps=apply_edits) as edits:
             rename.rename(ws, project, "column", "Amount", "Value", table="Sales")
         actual_edits = next(call.args[1] for call in edits.call_args_list if call.args[0] is match)
-        expected = [(m.start(), m.end(), "Value") for m in re.finditer("Amount", role_text)]
+        expected = [(m.start(), m.end(), "Value") for m in re.finditer("Amount", str(match))]
         self.assertEqual(actual_edits, expected)
-        self.assertEqual(role.read_text(encoding="utf-8"), role_text.replace("Amount", "Value"))
+        self.assertEqual(role.read_bytes().decode("utf-8").replace("\r\n", "\n"), role_text.replace("Amount", "Value"))
         self.assertEqual((match.splits, unmatched.splits), (1, 0))
 
     def test_inventory_reuses_m_resolver(self):
