@@ -12641,20 +12641,20 @@ class CiRegistrationTests(unittest.TestCase):
         }
         self.assertEqual(len(inherited_tip), 6)
         self.assertTrue(inherited_tip.issubset(recovery))
-        self.assertEqual(len(set(all_ids)), 238)
+        self.assertEqual(len(set(all_ids)), 239)  # PKG-T4-03 T32-6 adds one EvidenceHonestyTests case
         self.assertEqual(hashlib.sha256('\n'.join(sorted(set(all_ids))).encode()).hexdigest(),
-                         '8b6e3a8d32e18a9518bd0909f982320e1fe06c71c1956e6097342f163f52594f')
+                         '62adc651f0394932134cd9264bb6d579eac0fa3b7380beb41645cb11369ff8d1')
         counts = Counter(all_ids)
         imported = {case for case in all_ids if case.startswith((
             'test_evidence_honesty.EvidenceHonestyTests.',
             'test_evidence_rotation.EvidenceRotationTests.',
             'test_followup_graph.EvidenceTipTests.',
         ))}
-        self.assertEqual(len(imported), 78)
+        self.assertEqual(len(imported), 79)
         baseline = Counter(set(all_ids)) + Counter(imported)
         for label, actual, expected in (
             ('evidence executions', len(evidence_ids), 16),
-            ('total executions', len(all_ids), 238),
+            ('total executions', len(all_ids), 239),
             ('removed imported identities', baseline - counts, Counter(imported)),
         ):
             with self.subTest(inventory=label):
