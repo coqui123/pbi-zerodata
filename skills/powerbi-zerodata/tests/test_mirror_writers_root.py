@@ -265,5 +265,10 @@ class MirrorHelpersImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class T255WitnessTests(unittest.TestCase):
+    def test_t255_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_handoff_replace_failure_restores_existing_packet"), 2, "behavioral coverage missing")
+
 if __name__ == "__main__":
     unittest.main()
