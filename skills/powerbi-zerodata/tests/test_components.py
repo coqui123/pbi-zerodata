@@ -234,6 +234,38 @@ def check_filter_document_reads(check):
               {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
               "A-filters-3 writes only the replacement name to avoid a duplicate")
 
+        created = definition / "pages/p3/page.json"
+        created_text = '{"filterConfig":{"filters":[{"name":"created_name"}]}}'
+
+        def build_after_sibling_creation(*args, **kwargs):
+            created.parent.mkdir()
+            created.write_text(created_text, encoding="utf-8")
+            return build_filter(*args, **kwargs)
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_sibling_creation), \
+                patch.object(filters, "_id", side_effect=["created_name", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision in a new sibling")
+        check(created.read_bytes() == created_text.encode("utf-8"), "A-filters-3 preserves newly created sibling bytes")
+        check(json.loads(report.read_text(encoding="utf-8-sig")) ==
+              {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
+              "A-filters-3 writes the replacement name when a sibling is created")
+
+        def build_after_sibling_deletion(*args, **kwargs):
+            created.unlink()
+            return build_filter(*args, **kwargs)
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_sibling_deletion), \
+                patch.object(filters, "_id", side_effect=["created_name"]), \
+                patch.object(filters, "read_text_checked", wraps=filters.read_text_checked) as read:
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "created_name", "A-filters-3 ignores names from deleted siblings")
+        check(not created.exists(), "A-filters-3 leaves the deleted sibling absent")
+        check(sum(Path(call.args[0]) == created for call in read.call_args_list) == 1,
+              "A-filters-3 reads the deleted sibling only during preflight")
+
         report.write_bytes(golden)
         sibling.write_text("{", encoding="utf-8")
         try:

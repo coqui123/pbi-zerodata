@@ -36,9 +36,10 @@ def _compile_cache():
             xdg = os.environ.get('XDG_CACHE_HOME')
             root = (Path(xdg) if xdg else Path.home() / '.cache') / 'pbz' / 'check-staged'
         flags = sys.flags
+        int_max_str_digits = getattr(sys, 'get_int_max_str_digits', lambda: 'unavailable')()
         # Legacy markers can represent compiles that emitted warnings.
         settings = ('v2', sys.implementation.name, *sys.version_info[:3], flags.optimize,
-                    flags.bytes_warning, flags.dev_mode, flags.utf8_mode, sys.get_int_max_str_digits())
+                    flags.bytes_warning, flags.dev_mode, flags.utf8_mode, int_max_str_digits)
         cache = root / '-'.join(map(str, settings))
         cache.mkdir(parents=True, exist_ok=True)
         return cache

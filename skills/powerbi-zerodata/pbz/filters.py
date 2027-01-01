@@ -205,27 +205,31 @@ def _doc_signature(path):
     return info.st_mtime_ns, info.st_size, getattr(info, "st_ino", None)
 
 
+def _doc_paths(project):
+    ddir = os.path.join(project.mirror_report, "definition")
+    for cur, _d, fs in walk_tree(ddir):
+        for name in fs:
+            if name in ("report.json", "page.json", "visual.json"):
+                yield os.path.join(cur, name)
+
+
 def _strict_docs(project, collect=False):
     """Mutation reads every filter document first. A bad sibling is REFUSED, path only."""
     ddir = os.path.join(project.mirror_report, "definition")
     if not os.path.isdir(ddir):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
     docs = {} if collect else None
-    for cur, _d, fs in walk_tree(ddir):
-        for name in fs:
-            if name not in ("report.json", "page.json", "visual.json"):
-                continue
-            path = os.path.join(cur, name)
-            rel = os.path.relpath(path, project.ws.mirror).replace("\\", "/")
-            try:
-                # Capture before reading so an edit during the read invalidates the snapshot.
-                signature = _doc_signature(path) if collect else None
-                text, _ = read_text_checked(path, root=_mirror_root(project))
-                doc = json.loads(text)
-                if docs is not None:
-                    docs[path] = (signature, doc)
-            except (OSError, UnicodeError, ValueError):
-                raise PbzError("REFUSED", rel) from None
+    for path in _doc_paths(project):
+        rel = os.path.relpath(path, project.ws.mirror).replace("\\", "/")
+        try:
+            # Capture before reading so an edit during the read invalidates the snapshot.
+            signature = _doc_signature(path) if collect else None
+            text, _ = read_text_checked(path, root=_mirror_root(project))
+            doc = json.loads(text)
+            if docs is not None:
+                docs[path] = (signature, doc)
+        except (OSError, UnicodeError, ValueError):
+            raise PbzError("REFUSED", rel) from None
     return docs
 
 
@@ -273,15 +277,12 @@ def _filter_names(doc) -> set:
 
 def _all_filter_names(project) -> set:
     names = set()
-    ddir = os.path.join(project.mirror_report, "definition")
-    for cur, _d, fs in walk_tree(ddir):
-        for f in fs:
-            if f in ("report.json", "page.json", "visual.json"):
-                try:
-                    d = json.loads(read_text_checked(os.path.join(cur, f), root=_mirror_root(project))[0])
-                except ValueError:
-                    continue
-                names |= _filter_names(d)
+    for path in _doc_paths(project):
+        try:
+            doc = json.loads(read_text_checked(path, root=_mirror_root(project))[0])
+        except ValueError:
+            continue
+        names |= _filter_names(doc)
     return names
 
 
@@ -332,13 +333,14 @@ def add(ws, project, field: str, page: str | None = None, visual: str | None = N
     text, bom = read_text_checked(path, root=ws.mirror)
     doc = json.loads(text)
     taken = _filter_names(doc)
-    for sibling, (signature, cached) in docs.items():
+    for sibling in _doc_paths(project):
         if sibling == path:
             continue
+        signature, cached = docs.get(sibling, (None, None))
         if signature is None or _doc_signature(sibling) != signature:
             try:
                 cached = json.loads(read_text_checked(sibling, root=_mirror_root(project))[0])
-            except ValueError:
+            except (FileNotFoundError, ValueError):
                 continue
         taken |= _filter_names(cached)
     while flt["name"] in taken:
