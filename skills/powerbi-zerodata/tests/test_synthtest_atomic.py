@@ -194,5 +194,30 @@ class SynthEnvRestoreWitnessTests(unittest.TestCase):
             self.assertNotIn("PBZ_SYNTH_ROOT", os.environ)
 
 
-if __name__ == "__main__":
-    unittest.main()
+# PKG-T4-01 RED WITNESS T24-8
+class T248WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        # remove commits a delete through synthtest.commit_bytes, which calls os.remove.
+        scenarios = (
+            ("test_remove_only_selected_saved_synthtest",
+             ('synthtest.remove(', 'REMOVED', 'file_map(', 'assertEqual(')),
+            ("test_remove_delete_failure_preserves_both_saved_synthtests_and_retries",
+             ('synthtest.remove(', 'os.remove', 'assertRaises(', 'file_map(', 'REMOVED', '.pbz-tmp')),
+        )
+        missing = []
+        with open(__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        for method, markers in scenarios:
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+        self.assertFalse(missing, "\n".join(missing))
+
