@@ -190,19 +190,29 @@ class MemoryDisclosureFixtureTests(unittest.TestCase):
 
 
 class MemoryDisclosureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        template = cls.enterClassContext(tempfile.TemporaryDirectory())
+        root = os.path.join(template, "ws")
+        test_parity.build(root)
+        cls.template = common.Workspace(root)
+        cls.template.private = os.path.join(template, "private")
+        os.makedirs(cls.template.private)
+        mirror.pull(cls.template, cls.template.project())
+        pol = policy.load(cls.template)
+        pol["disclosure"] = "strict"
+        policy.save(cls.template, pol)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = os.path.join(self.tmp.name, "ws")
-        test_parity.build(root)
+        private = os.path.join(self.tmp.name, "private")
+        shutil.copytree(self.template.root, root)
+        shutil.copytree(self.template.private, private)
         self.ws = common.Workspace(root)
-        self.ws.private = os.path.join(self.tmp.name, "private")
-        os.makedirs(self.ws.private)
+        self.ws.private = private
         self.project = self.ws.project()
-        mirror.pull(self.ws, self.project)
-        pol = policy.load(self.ws)
-        pol["disclosure"] = "strict"
-        policy.save(self.ws, pol)
 
     def _engine(self, verb, payload, timeout=30):
         return {"ok": True, "model": {"size_band": "<1 MiB"},
