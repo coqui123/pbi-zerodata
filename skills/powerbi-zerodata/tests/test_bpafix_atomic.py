@@ -110,7 +110,9 @@ class BpaFixAtomicTests(unittest.TestCase):
             dry = fix.run(self.ws, self.project, [self.rule], dry_run=True)
         commit.assert_not_called()
         self.assertEqual(dry["result"], "DRY_RUN")
-        self.assertGreaterEqual(len(dry["files"]), 2)
+        self.assertEqual(set(dry["files"]),
+                         {os.path.relpath(path, self.ws.mirror).replace("\\", "/")
+                          for path in self._planned()})
         self.assertEqual(file_map(self.project.mirror_model), before)
 
     def _second_write_failure(self, persistent):
@@ -133,6 +135,38 @@ class BpaFixAtomicTests(unittest.TestCase):
 
     def test_second_write_persistent_failure_rolls_back(self):
         self._second_write_failure(persistent=True)
+
+    def test_fix_commit_matches_dry_run(self):
+        from pbz import tmdl
+
+        before = file_map(self.ws.mirror)
+        dry = fix.run(self.ws, self.project, [self.rule], dry_run=True)
+        self.assertEqual(dry["result"], "DRY_RUN")
+        self.assertEqual(file_map(self.ws.mirror), before)
+        with patch.object(fix, "commit_bytes", wraps=common.commit_bytes) as commit:
+            result = fix.run(self.ws, self.project, [self.rule])
+        commit.assert_called_once()
+        self.assertEqual(result["result"], "FIXED")
+        after = file_map(self.ws.mirror)
+        changed = {rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)}
+        expected = {os.path.relpath(path, self.ws.mirror).replace("\\", "/") for path in self._planned()}
+        self.assertEqual(set(dry["files"]), expected)
+        self.assertEqual(set(result["files"]), changed)
+        self.assertEqual(changed, expected)
+        model = tmdl.load_model(os.path.join(self.project.mirror_model, "definition"))
+        for table, column in (("Sales", "Amount"), ("Customer", "SortOrder")):
+            with self.subTest(table=table, column=column):
+                self.assertEqual(model.table(table).columns[column].node.prop("summarizeBy"), "none")
+
+    def test_fix_retries_after_rollback(self):
+        plan = fix.run(self.ws, self.project, [self.rule], dry_run=True)
+        self.assertEqual(plan["result"], "DRY_RUN")
+        self._second_write_failure(persistent=False)
+        self.assertEqual(fix.run(self.ws, self.project, [self.rule], dry_run=True), plan)
+        result = fix.run(self.ws, self.project, [self.rule])
+        self.assertEqual(result["result"], "FIXED")
+        self.assertEqual(result["files"], plan["files"])
+        self.assertEqual(fix.run(self.ws, self.project, [self.rule], dry_run=True)["files"], [])
 
     def test_unreadable_target_refuses_before_write(self):
         before = file_map(self.project.mirror_model)
