@@ -179,7 +179,7 @@ APPROVED_WINDOWS = {
 }
 
 
-def _reports(skip_map):
+def _base_and_rows(skip_map):
     entries = json.loads(MANIFEST.read_text())
     rows = [dict(entry, exit_code=0,
                  skip_reasons=list(skip_map.get(entry['id'], [])), error=None)
@@ -193,19 +193,46 @@ def _reports(skip_map):
         'scan': {'completed': True, 'ok': True},
     }
     base['identity']['os'] = 'Windows-2025'
+    return base, rows, entries
+
+
+def _reports(skip_map):
+    base, rows, entries = _base_and_rows(skip_map)
+    row_by_id = {}
+    for row in rows:
+        row_by_id.setdefault(row['id'], row)
     return dict(copy.deepcopy(base), shard='serial', executed=copy.deepcopy(rows)), [
         dict(copy.deepcopy(base), shard=i, executed=copy.deepcopy([
-            next(row for row in rows if row['id'] == entry['id']) for entry in group
+            row_by_id[entry['id']] for entry in group
         ])) for i, group in enumerate(allocate(entries, 2))
     ]
 
 
 def _serial_report(skip_map):
-    reference, _ = _reports(skip_map)
-    return reference
+    base, rows, _ = _base_and_rows(skip_map)
+    return dict(copy.deepcopy(base), shard='serial', executed=copy.deepcopy(rows))
 
 
 class SkipCaptureTests(unittest.TestCase):
+    def test_r05_13_default_file_scan_reuses_compiled_patterns(self):
+        fresh = canary_scan.scan_patterns(True)
+        signature = lambda patterns: [(p.pattern, p.flags) for p in patterns]
+        self.assertEqual(len(fresh), 72)
+        self.assertEqual(signature(getattr(canary_scan, 'FILE_PATTERNS', fresh)), signature(fresh))
+        self.assertNotEqual(signature(fresh), signature(canary_scan.OUTPUT_PATTERNS))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(canary_scan.re, 'compile', wraps=canary_scan.re.compile) as compile_pattern:
+                scans = [canary_scan.scan([root]) for _ in range(3)]
+            clean = canary_scan.scan([root], patterns=fresh)
+            self.assertEqual(scans, [clean] * 3)
+            hit = root / 'synthetic.txt'
+            hit.write_text(canary_scan.CAN['canary-strings'][0], encoding='utf-8')
+            reference = canary_scan.scan([root], patterns=fresh)
+            self.assertEqual(len(reference['failures']), 1)
+            self.assertEqual(canary_scan.scan([root]), reference)
+        self.assertEqual(compile_pattern.call_count, 0)
+
     def test_sidecar_records_skip_from_real_bootstrap(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):
             path = Path(tmp, 'suite.py')
@@ -399,7 +426,16 @@ class SkipCaptureTests(unittest.TestCase):
         self.assertTrue(compare(reference, shards))
 
     def test_serial_inventory_enforces_approved_skips(self):
-        report = _serial_report(APPROVED_WINDOWS)
+        """T49-7: serial inventory copies only its own rows."""
+        with patch.object(copy, 'deepcopy', wraps=copy.deepcopy) as deepcopy:
+            report = _serial_report(APPROVED_WINDOWS)
+        list_copies = sum(isinstance(args[0], list) for args, _ in deepcopy.call_args_list)
+        reference, shards = _reports(APPROVED_WINDOWS)
+        self.assertEqual(report, reference)
+        self.assertEqual(_serial_report({}), _reports({})[0])
+        shard = next(row for part in shards for row in part['executed'] if row['id'] == 'mcp')
+        shard['skip_reasons'].clear()
+        self.assertEqual(report, reference)
         self.assertTrue(serial_inventory(report))
         extra = copy.deepcopy(report)
         next(row for row in extra['executed'] if row['id'] == 'pbz_state_atomic')['skip_reasons'].append(
@@ -412,6 +448,7 @@ class SkipCaptureTests(unittest.TestCase):
         for variant, changed in [('extra', extra), ('missing', missing)]:
             with self.subTest(variant=variant), self.assertRaises(ValueError):
                 serial_inventory(changed)
+        self.assertEqual(list_copies, 1)
 
     def test_declared_skips_match_approved_inventory(self):
         # R06-1: approvals are structured {test, reason} records. APPROVED_WINDOWS

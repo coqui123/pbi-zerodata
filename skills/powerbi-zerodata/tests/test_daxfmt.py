@@ -182,6 +182,52 @@ class DaxFmtStaleTextTests(unittest.TestCase):
         with open(path, "rb") as handle:
             return handle.read()
 
+    def test_a_daxfmt_2_declaration_offsets_visit_linear_number_of_lines(self):
+        visits = []
+
+        class CountingLines(list):
+            def __iter__(self):
+                for line in super().__iter__():
+                    visits.append(None)
+                    yield line
+
+            def __getitem__(self, index):
+                value = super().__getitem__(index)
+                return CountingLines(value) if isinstance(index, slice) else value
+
+        class CountingText(str):
+            def splitlines(self, keepends=False):
+                return CountingLines(super().splitlines(keepends))
+
+        prefix = "table Sales\r\n" + "\r\n" * 1874
+        rows = [
+            ("\tmeasure M{0} = sum ( Sales[Amount] )\r\n",
+             "\tmeasure M{0} = SUM(Sales[Amount])\r\n"),
+            ("\tmeasure M{0} =\r\n\t\t\tSUM(Sales[Amount])\r\n",
+             "\tmeasure M{0} = SUM(Sales[Amount])\r\n"),
+            ("\tmeasure M{0} = 1\r\n", "\tmeasure M{0} = 1\r\n"),
+            ("\tmeasure M{0} = VAR N=1 RETURN N\r\n",
+             "\tmeasure M{0} =\r\n\t\t\tVAR N = 1\r\n\t\t\tRETURN N\r\n"),
+        ]
+        source = prefix + "".join(rows[i % len(rows)][0].format(i) for i in range(100))
+        expected = prefix + "".join(rows[i % len(rows)][1].format(i) for i in range(100))
+        self.assertEqual(len(source.splitlines()), 2000)
+        path = self._table("Sales", source)
+        mdef = os.path.dirname(self.tables)
+        model = tmdl.load_model(mdef, root=os.path.dirname(self.project.mirror_model))
+        doc = model.docs["tables/Sales.tmdl"]
+        self.assertEqual(len(doc.regions), 100)
+        doc.text = CountingText(doc.text)
+        with patch.object(tmdl, "load_model", return_value=model):
+            result = daxfmt.run(self.ws, self.project, apply=True)
+        self.assertEqual(self._read(path), expected.encode("utf-8"))
+        self.assertEqual(result, {
+            "verb": "format", "mode": "apply", "formatted": 75, "unchanged": 25,
+            "objects": [f"Sales[M{i}]" for i in range(100) if i % len(rows) != 2],
+            "skipped": [], "next": "pbz diff, then pbz push",
+        })
+        self.assertLessEqual(len(visits), 4000)
+
     def test_edit_after_load_refuses_and_keeps_the_edit(self):
         path = self._table("Sales", "table Sales\n\n\tmeasure Total = SUM ( Sales[Amount] )\n\n"
                                     "\tmeasure Noted = SUM(Sales[Amount]) // keep this comment\n")

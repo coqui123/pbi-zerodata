@@ -62,13 +62,15 @@ def _expressions_only(rel: str, before: str, after: str, expected: dict[tuple[st
     changed = set(expected)
     if _shape(old, before, changed) != _shape(new, after, changed):
         return False
-    for (table, name), expr in expected.items():
-        hits = [node for node in new.nodes
-                if node.kind == "measure" and node.name == name and node.parent is not None
-                and node.parent.kind == "table" and node.parent.name == table]
+    hits_by_key = {}
+    for node in new.nodes:
+        if node.kind == "measure" and node.parent is not None and node.parent.kind == "table":
+            hits_by_key.setdefault((node.parent.name, node.name), []).append(node)
+    for key, expr in expected.items():
+        hits = hits_by_key.get(key, ())
         if len(hits) != 1:
             return False
-        regs = [reg for reg in new.regions if reg.node is hits[0] and reg.prop == "expression"]
+        regs = [reg for reg in new.regions_for(hits[0]) if reg.prop == "expression"]
         if len(regs) != 1 or after[regs[0].start:regs[0].end] != expr:
             return False
     return True

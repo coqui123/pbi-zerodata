@@ -93,20 +93,130 @@ class SurfaceProblemsTests(unittest.TestCase):
             1, self.needle, self.mcp_out, self.needle, expect_ok=False), [])
 
 
+class MemoryDisclosureFixtureTests(unittest.TestCase):
+    def test_t36_12_template_copies_match_fresh_fixtures_in_both_orders(self):
+        from contextlib import ExitStack
+        from datetime import datetime
+
+        class FixtureClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 1, 3, 3, 4, 5, tzinfo=tz)
+
+        self.enterContext(patch.object(mirror.dt, "datetime", FixtureClock))
+        names = unittest.TestLoader().getTestCaseNames(MemoryDisclosureTests)
+        self.assertEqual(len(names), 10)
+        excluded = {"private/key.bin", "private/index.json", "private/categories.bin"}
+
+        def snapshot(root, private):
+            return {
+                f"{label}/{path.relative_to(base).as_posix()}": path.read_bytes() if path.is_file() else None
+                for label, base in (("ws", Path(root)), ("private", Path(private)))
+                for path in base.rglob("*")
+                if f"{label}/{path.relative_to(base).as_posix()}" not in excluded
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "ws")
+            test_parity.build(root)
+            fresh = common.Workspace(root)
+            fresh.private = os.path.join(tmp, "private")
+            os.makedirs(fresh.private)
+            mirror.pull(fresh, fresh.project())
+            pol = policy.load(fresh)
+            pol["disclosure"] = "strict"
+            policy.save(fresh, pol)
+            excluded.update(f"private/{path.name}" for path in Path(fresh.private).glob("tokens.*"))
+            expected = snapshot(root, fresh.private)
+
+        mutators = {name: getattr(MemoryDisclosureTests, name) for name in (
+            "test_summary_drops_unknown_band_vocabulary_and_keeps_siblings",
+            "test_summary_is_project_bound_on_every_describe_path",
+        )}
+
+        def exercise(case):
+            ws, project = case.ws, case.project
+            self.assertEqual(list(Path(ws.private).glob("tokens.*")), [])
+            actual = snapshot(ws.root, ws.private)
+            self.assertEqual(actual.keys(), expected.keys())
+            differences = [path for path in actual if actual[path] != expected[path]]
+            self.assertEqual(differences, [])
+            template_root = os.path.dirname(build.call_args.args[0])
+            if template_root != os.path.dirname(ws.root):
+                marker = template_root.encode("utf-8")
+                escaped = json.dumps(template_root)[1:-1].encode("utf-8")
+                for name, data in actual.items():
+                    if data is not None:
+                        self.assertNotIn(marker, data, name)
+                        self.assertNotIn(escaped, data, name)
+                for path in (project.mirror_model, project.mirror_report, ws.policy_path, ws.private):
+                    self.assertNotIn(template_root, path)
+            method = mutators.get(case._testMethodName)
+            if method is not None:
+                method(case)
+            # Every case mutates both trees. The following case must still start pristine.
+            (Path(ws.pbz_dir) / "fixture-mutation").touch()
+            (Path(ws.private) / "fixture-mutation").touch()
+
+        real_copy = shutil.copytree
+        for order in (names, names[::-1]):
+            with self.subTest(first=order[0]):
+                copies = []
+                copying = False
+
+                def copytree(src, dst, *args, **kwargs):
+                    nonlocal copying
+                    if copying:
+                        return real_copy(src, dst, *args, **kwargs)
+                    if pull.call_args and os.fspath(src) in (
+                        pull.call_args.args[0].root, pull.call_args.args[0].private,
+                    ):
+                        copies.append((src, dst))
+                    copying = True
+                    try:
+                        return real_copy(src, dst, *args, **kwargs)
+                    finally:
+                        copying = False
+
+                with ExitStack() as stack:
+                    build = stack.enter_context(patch.object(test_parity, "build", wraps=test_parity.build))
+                    pull = stack.enter_context(patch.object(mirror, "pull", wraps=mirror.pull))
+                    stack.enter_context(patch.object(shutil, "copytree", side_effect=copytree))
+                    for name in names:
+                        stack.enter_context(patch.object(MemoryDisclosureTests, name, exercise))
+                    result = unittest.TestResult()
+                    unittest.TestSuite(MemoryDisclosureTests(name) for name in order).run(result)
+                self.assertEqual(result.testsRun, 10)
+                self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+                self.assertEqual((build.call_count, pull.call_count, len(copies)), (1, 1, 20))
+
+
 class MemoryDisclosureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        template = cls.enterClassContext(tempfile.TemporaryDirectory())
+        root = os.path.join(template, "ws")
+        test_parity.build(root)
+        cls.template = common.Workspace(root)
+        cls.template.private = os.path.join(template, "private")
+        os.makedirs(cls.template.private)
+        mirror.pull(cls.template, cls.template.project())
+        pol = policy.load(cls.template)
+        pol["disclosure"] = "strict"
+        policy.save(cls.template, pol)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = os.path.join(self.tmp.name, "ws")
-        test_parity.build(root)
+        private = os.path.join(self.tmp.name, "private")
+        shutil.copytree(self.template.root, root)
+        shutil.copytree(self.template.private, private)
+        for path in Path(private).glob("tokens.*"):
+            path.unlink()
         self.ws = common.Workspace(root)
-        self.ws.private = os.path.join(self.tmp.name, "private")
-        os.makedirs(self.ws.private)
+        self.ws.private = private
         self.project = self.ws.project()
-        mirror.pull(self.ws, self.project)
-        pol = policy.load(self.ws)
-        pol["disclosure"] = "strict"
-        policy.save(self.ws, pol)
 
     def _engine(self, verb, payload, timeout=30):
         return {"ok": True, "model": {"size_band": "<1 MiB"},
@@ -117,6 +227,28 @@ class MemoryDisclosureTests(unittest.TestCase):
                 "relationships": [], "coverage": "FULL", "predicates": "DONE"}
 
     def test_strict_live_and_cached_shape_drop_bands(self):
+        """A-memory-3: one policy read supplies the live disclosure projection."""
+        for disclosure in ("strict", "shape"):
+            with self.subTest(disclosure=disclosure):
+                with patch.object(memory.policy_mod, "load", return_value={"disclosure": disclosure}) as load, \
+                        patch.object(memory, "engine_call", side_effect=self._engine) as engine_call, \
+                        patch.object(memory.desktop, "require_port", return_value=1), \
+                        patch.object(memory.checks, "spend", return_value=True), \
+                        patch.object(memory, "_rev", return_value="m-fixture"):
+                    result = memory.run(self.ws, self.project)
+                self.assertEqual(engine_call.call_args.args[1]["disclosure"], disclosure)
+                self.assertEqual(bool(_bands(json.dumps(result))), disclosure == "shape")
+                saved = json.loads((Path(self.ws.pbz_dir) / "memory.json").read_text(encoding="utf-8"))
+                self.assertTrue(saved.pop("saved_at"))
+                self.assertEqual(saved, {**{k: v for k, v in result.items() if k != "saved"},
+                                         "disclosure": disclosure, "mirror_rev": "m-fixture"})
+                self.assertEqual(load.call_count, 1)
+        with patch.object(memory.policy_mod, "load", side_effect=common.PbzError("REFUSED")), \
+                patch.object(memory.desktop, "require_port") as port:
+            with self.assertRaises(common.PbzError) as caught:
+                memory.run(self.ws, self.project)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            port.assert_not_called()
         with patch("pbz.memory.engine_call", self._engine), patch("pbz.memory.desktop.require_port", lambda p: 1), \
                 patch("pbz.memory.checks.spend", lambda *a, **k: True):
             live = memory.run(self.ws, self.project)

@@ -30,8 +30,11 @@ GUID = "pbzTestVisual1234567890ABCDEF"
 CANARY_JS = "PBZ_CANARY_VISUAL_CODE"
 
 
-def privacy_problems(blobs):
-    return ["custom visual code reached the mirror or an output"] if CANARY_JS in "\n".join(blobs) else []
+def privacy_problems(texts):
+    # map releases each text before requesting the next file.
+    return ["custom visual code reached the mirror or an output"] if any(
+        map(lambda text: CANARY_JS in text, texts)
+    ) else []
 
 
 def make_pbiviz(path: str, guid: str = GUID, evil: bool = False) -> None:
@@ -278,6 +281,47 @@ class VisualTests(unittest.TestCase):
         rj = os.path.join(project.mirror_report, "definition", "report.json")
     
         self.tmp, self.root, self.ws, self.project, self.page, self.rj = tmp, root, ws, project, page, rj
+
+    def test_t51_14_privacy_scan_short_circuits_after_a_canary(self):
+        seen = []
+
+        def texts():
+            for text in ("clean", CANARY_JS):
+                seen.append(text)
+                yield text
+            raise OSError("synthetic unreadable tail")
+
+        finding = ["custom visual code reached the mirror or an output"]
+        self.assertEqual(privacy_problems(iter(["clean", "also clean"])), [])
+        self.assertEqual(privacy_problems(iter(["clean", CANARY_JS])), finding)
+        try:
+            problems = privacy_problems(texts())
+        except OSError as exc:
+            self.fail(str(exc))
+        self.assertEqual(problems, finding)
+        self.assertEqual(seen, ["clean", CANARY_JS])
+
+    def test_t51_14_privacy_scan_bounds_peak_file_text(self):
+        import gc
+        import tracemalloc
+
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.ws = common.Workspace(self.root)
+        self.ws.private = os.path.join(self.root, "fixture-private")
+        root = Path(self.ws.mirror)
+        root.mkdir()
+        for number in range(20):
+            (root / f"fixture{number}.txt").write_bytes(b"x" * (200 * 1024))
+        texts = getattr(self, "_privacy_texts", None) or self._privacy_blobs
+        gc.collect()
+        tracemalloc.start()
+        try:
+            problems = privacy_problems(texts())
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(problems, [])
+        self.assertLessEqual(peak, 600 * 1024)
 
     def test_registration_conflict(self):
         check_registration_conflict(self.check)
@@ -702,24 +746,28 @@ class VisualTests(unittest.TestCase):
         check(rj_bytes() == reg_rj and contract_bytes(G9) is None,
               "a failed register contract save left the registration or a contract behind")
 
-    def _privacy_blobs(self):
+    def _privacy_texts(self):
         ws, root = self.ws, self.root
         pending = os.path.join(ws.private, visuals.PENDING)
-        blobs = [json.dumps(self.outputs, ensure_ascii=False)]
+        yield json.dumps(self.outputs, ensure_ascii=False)
         for base in (ws.mirror, os.path.join(root, ".pbz"), ws.private):
             for cur, dirs, fs in os.walk(base):
                 dirs[:] = [d for d in dirs if os.path.join(cur, d) != pending]
                 for fn in fs:
                     with open(os.path.join(cur, fn), encoding="utf-8", errors="replace") as h:
-                        blobs.append(h.read())
-        return blobs
+                        yield h.read()
 
     def _privacy_scan(self):
         ws, project = self.ws, self.project
         self.check(os.path.isdir(ws.private), f"ws.private missing: {ws.private}")
-        self.check(not privacy_problems(self._privacy_blobs()), "custom visual code reached the mirror or an output")
-        pulled = self.keep(mirror.pull(ws, project, rebase=True))
-        problems = privacy_problems(self._privacy_blobs() + [json.dumps(pulled, ensure_ascii=False)])
+        self.check(not privacy_problems(self._privacy_texts()), "custom visual code reached the mirror or an output")
+        pulled = mirror.pull(ws, project, rebase=True)
+
+        def post_pull_texts():
+            yield json.dumps(pulled)
+            yield from self._privacy_texts()
+
+        problems = privacy_problems(post_pull_texts())
         self.check(not os.path.isdir(os.path.join(project.mirror_report, "CustomVisuals")), f"CustomVisuals mirrored: {pulled}")
         return problems
 
@@ -771,7 +819,21 @@ class VisualTests(unittest.TestCase):
         planted = Path(self.ws.mirror, "post-pull-canary.txt")
         self.assertEqual(planted.read_text(encoding="utf-8"), CANARY_JS)
         planted.unlink()
-        self.assertEqual(privacy_problems(self._privacy_blobs()), [])
+        self.assertEqual(privacy_problems(self._privacy_texts()), [])
+
+    def test_pull_result_witness(self):
+        real_pull = mirror.pull
+
+        def pull_with_package_code(ws, project, *args, **kwargs):
+            result = real_pull(ws, project, *args, **kwargs)
+            if kwargs.get("rebase") is True:
+                result["canary"] = CANARY_JS
+            return result
+
+        with patch.object(mirror, "pull", side_effect=pull_with_package_code):
+            problems = self._privacy_scenario()
+        self.assertEqual(problems, ["custom visual code reached the mirror or an output"])
+        self.assertEqual(privacy_problems(self._privacy_texts()), [])
 
     def test_refusal_detail(self):
         def refuse_with_package_code():

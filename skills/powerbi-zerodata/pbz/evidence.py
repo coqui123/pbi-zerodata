@@ -669,20 +669,24 @@ def _last_mac(text: str | None) -> str | None:
     return last
 
 
-def _tip(ws) -> str:
+def _tip(ws, prefix=None) -> str:
     """Authenticate every chained record before choosing the next tip.
 
     Legacy unchained lines stay on disk and remain visibly BROKEN to readers.
     They cannot supply a tip; any invalid authenticated link refuses further writes.
     Beside a legacy migration manifest the migration must hold and every line after the bound
-    prefixes must be a valid chained link.
+    prefixes must be a valid chained link. When requested, track whether
+    the acceptance reader reaches the append point and can parse a new record there.
     """
     key, state, man, view = _reader_state(ws)
     if state != "absent":
         if state != "valid":
             raise PbzError("REFUSED", MIGRATION_MISMATCH)
         prev = man["anchor"]
-        for _path, _legacy, rest in view:
+        for path, legacy, rest in view:
+            if prefix is not None and legacy and rest and not rest.strip() and path == _log_path(ws):
+                # A bound segment has stricter rules for a blank suffix than the active log.
+                prefix["check_rotation"] = True
             for line in rest.split("\n"):
                 if not line.strip():
                     continue
@@ -701,17 +705,26 @@ def _tip(ws) -> str:
             raise PbzError("REFUSED", UNUSABLE) from None
     prev = _anchor(ws)
     files = _log_files(ws)
+    active_path = _log_path(ws)
     for path in files:
-        for line in (_read_log(ws, path) or "").split("\n"):
+        text = _read_log(ws, path) or ""
+        lines = text.split("\n")
+        if prefix is not None and path == active_path:
+            prefix["separated"] = not lines[-1].strip(" \t\r")
+        for line in lines:
             if not line.strip():
                 continue
             try:
                 obj = json.loads(line)
             except (ValueError, RecursionError):
-                if path == _log_path(ws):
+                if path == active_path:
                     raise PbzError("REFUSED", UNUSABLE) from None
+                if prefix is not None:
+                    prefix["open"] = False
                 continue  # Preserve legacy segment junk; readers still mark it BROKEN.
             if not isinstance(obj, dict) or "chain_mac" not in obj:
+                if prefix is not None:
+                    prefix["open"] = False
                 continue
             if not _chain_ok(key, prev, obj):
                 raise PbzError("REFUSED", UNUSABLE)
@@ -719,14 +732,14 @@ def _tip(ws) -> str:
     return prev
 
 
-def _stamp(ws, entries: list[dict]) -> None:
+def _stamp(ws, entries: list[dict], prefix) -> None:
     if _manifest_present(ws):
         # Validate with the existing key first: an invalid migration must not create a key.
-        prev = _tip(ws)
+        prev = _tip(ws, prefix)
         key = dpapi.load_key(ws.private)
     else:
         key = dpapi.load_key(ws.private)
-        prev = _tip(ws)
+        prev = _tip(ws, prefix)
     for i, entry in enumerate(entries):
         clean = _nocr(entry)
         clean.pop("chain_mac", None)
@@ -859,7 +872,7 @@ def verify_chain(ws) -> dict:
 
 
 @_locked
-def _append_lines(ws, entries: list[dict]) -> None:
+def _append_lines(ws, entries: list[dict]) -> tuple[set[str], set[str]] | None:
     """One checked append for the whole batch. A file already over 1 MiB is refused.
 
     A batch that would cross the cap rotates the active log into a numbered segment first,
@@ -867,7 +880,8 @@ def _append_lines(ws, entries: list[dict]) -> None:
     """
     if not entries:
         return
-    _stamp(ws, entries)
+    prefix = {"open": True, "separated": True, "check_rotation": False}
+    _stamp(ws, entries, prefix)
     text = "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries)
     if len(text.encode("utf-8")) > LOG_CAP:
         raise PbzError("REFUSED", OVER_CAP)
@@ -876,7 +890,9 @@ def _append_lines(ws, entries: list[dict]) -> None:
     # _stamp proved any migration valid. A migrated legacy prefix without a final LF gets one
     # separator, counted in the cap; a rotated new active log never gets it.
     sep = ""
-    if _manifest_present(ws):
+    rotated = False
+    migrated = _manifest_present(ws)
+    if migrated:
         active = _read_log(ws) or ""
         if active and not active.endswith("\n"):
             sep = "\n"
@@ -892,6 +908,8 @@ def _append_lines(ws, entries: list[dict]) -> None:
         if size > LOG_CAP:
             raise PbzError("REFUSED", OVER_CAP) from None
         _rotate(ws)
+        rotated = True
+        prefix["separated"] = True
         try:
             append_checked(path, text, root=root, max_bytes=LOG_CAP)
         except PbzError as err2:
@@ -901,10 +919,19 @@ def _append_lines(ws, entries: list[dict]) -> None:
     except OSError:
         raise PbzError("REFUSED", UNUSABLE) from None
     try:
-        _prune(ws)
+        pruned = _prune(ws)
     except (PbzError, OSError):
-        # The batch is already durable. A prune problem must not look like a lost append.
-        pass
+        # Let the acceptance reader resolve the state after a partial prune.
+        return None
+    # A removed segment can change whether the reader reaches the appended records.
+    if pruned and pruned["pruned_segments"]:
+        return None
+    if migrated and ((rotated and prefix["check_rotation"]) or (pruned and pruned["anchor_kept"])):
+        return None
+    if not (prefix["open"] and prefix["separated"]):
+        return set(), set()
+    return ({entry["chain_mac"] for entry in entries if entry.get("stage") != "UNSAFE_ACCEPTED"},
+            {entry["chain_mac"] for entry in entries})
 
 
 def _controls(value: str) -> bool:
@@ -1967,16 +1994,16 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
                     **({"scope": "review:--accept"} if unsafe else {}),
                     "summary": {"accepted": True}}
         batch = [accepted]
-        _append_lines(ws, batch)
+        acceptance = _append_lines(ws, batch)
         # _stamp replaces the list element. The replacement is what was written.
         stamped = batch[0]
         mac = stamped.get("chain_mac") if isinstance(stamped, dict) else None
         if unsafe:
-            if isinstance(mac, str) and mac in _chain_macs(ws):
+            if isinstance(mac, str) and mac in (acceptance[1] if acceptance is not None else _chain_macs(ws)):
                 clean = _validate_record(stamped, project.name)
                 if clean is not None:
                     entries.append(clean)
-        elif isinstance(mac, str) and mac in _accepted_macs(ws):
+        elif isinstance(mac, str) and mac in (acceptance[0] if acceptance is not None else _accepted_macs(ws)):
             from . import handoff
             handoff.accept_generated(ws, project, cur_m, cur_r)
             clean = _validate_record(stamped, project.name)

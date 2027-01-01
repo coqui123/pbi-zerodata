@@ -37,25 +37,31 @@ def _measure(model, target: str):
     return found
 
 
-def _resolve_function(model, name: str):
+def _resolve_function(model, name: str, indexes):
     """Function node by DAX's case-insensitive name, or None."""
     if not name:
         return None
     found = model.functions.get(name)
     if found is not None:
         return found
-    low = name.lower()
-    for key, node in model.functions.items():
-        if key.lower() == low or getattr(node, "name", "").lower() == low:
-            return node
-    return None
+    if "functions" not in indexes:
+        by_name = {}
+        for key, node in model.functions.items():
+            by_name.setdefault(key.lower(), node)
+            by_name.setdefault(getattr(node, "name", "").lower(), node)
+        indexes["functions"] = by_name
+    return indexes["functions"].get(name.lower())
 
 
-def _function_body(model, node) -> str:
+def _function_body(model, node, indexes) -> str:
     doc = model.docs.get(node.file)
     if doc is None:
-        low = (node.file or "").lower()
-        doc = next((item for path, item in model.docs.items() if path.lower() == low), None)
+        if "docs" not in indexes:
+            by_path = {}
+            for path, item in model.docs.items():
+                by_path.setdefault(path.lower(), item)
+            indexes["docs"] = by_path
+        doc = indexes["docs"].get((node.file or "").lower())
     if doc is None:
         return ""
     reg = next((r for r in doc.regions_for(node) if r.kind == "dax"), None)
@@ -75,16 +81,17 @@ def run(ws, project, target: str) -> dict:
     functions: list[str] = []
     bodies: dict[str, str] = {}
     fn_seen: set[str] = set()
+    indexes = {}
 
     def walk_function(name: str):
         key = name.lower()
         if key in fn_seen:
             return
         fn_seen.add(key)
-        node = _resolve_function(model, name)
+        node = _resolve_function(model, name, indexes)
         if node is None:
             return
-        raw = _function_body(model, node)
+        raw = _function_body(model, node, indexes)
         body = _compact_dax(raw)
         if not body:
             return

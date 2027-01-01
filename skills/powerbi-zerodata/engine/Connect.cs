@@ -105,16 +105,26 @@ public sealed class Meta
         }
     }
 
+    NameIndex<TableMeta>? _tableIndex;
+    Dictionary<TableMeta, NameIndex<ColumnMeta>>? _columnIndexes;
+
+    // Published metadata is immutable. The indexes also tolerate count changes by scanning the list.
+    internal void BuildIndex()
+    {
+        _tableIndex = new NameIndex<TableMeta>(Tables, t => t.Name);
+        _columnIndexes = Tables.ToDictionary(t => t, t => new NameIndex<ColumnMeta>(t.Columns, c => c.Name));
+    }
+
     public TableMeta? FindTable(string name)
-        => Tables.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.Ordinal))
-           ?? Tables.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+        => _tableIndex != null ? _tableIndex.Find(name) : NameIndex<TableMeta>.FindLinear(Tables, t => t.Name, name);
 
     public ColumnMeta? FindColumn(string table, string column)
     {
         var t = FindTable(table);
         if (t == null) return null;
-        return t.Columns.FirstOrDefault(c => string.Equals(c.Name, column, StringComparison.Ordinal))
-               ?? t.Columns.FirstOrDefault(c => string.Equals(c.Name, column, StringComparison.OrdinalIgnoreCase));
+        return _columnIndexes != null && _columnIndexes.TryGetValue(t, out var index)
+            ? index.Find(column)
+            : NameIndex<ColumnMeta>.FindLinear(t.Columns, c => c.Name, column);
     }
 
     /// <summary>Resolves "'T'[C]" / "T[C]" against the model; unknown -> UNKNOWN_OBJECT, unparsable -> BAD_REQUEST.</summary>
@@ -588,6 +598,7 @@ public sealed class Conn : IDisposable
                 IsActive = B(r[4]),
             });
         });
+        meta.BuildIndex();
         return meta;
     }
 

@@ -55,10 +55,20 @@ public static class DepsCollect
                 break;
             }
             taken++;
-            var row = new[] { type(r[0]), name(r[1]), name(r[2]), type(r[3]), name(r[4]), name(r[5]) };
-            if (!seen.Add((row[0], row[1], row[2], row[3], row[4], row[5]))) continue;
+            string objectType = type(r[0]);
+            string objectTable = name(r[1]);
+            string objectName = name(r[2]);
+            string referenceType = type(r[3]);
+            string referenceTable = name(r[4]);
+            string referenceName = name(r[5]);
+            if (!seen.Add((objectType, objectTable, objectName, referenceType, referenceTable, referenceName))) continue;
             var a = new JsonArray();
-            foreach (var cell in row) a.Add(cell);
+            a.Add(objectType);
+            a.Add(objectTable);
+            a.Add(objectName);
+            a.Add(referenceType);
+            a.Add(referenceTable);
+            a.Add(referenceName);
             edges.Add(a);
         }
         return (edges, truncated);

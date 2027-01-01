@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from copy import copy
 from unittest import mock
 from unittest.mock import patch
 
@@ -65,6 +66,86 @@ class FollowupAuthorTests(unittest.TestCase):
         if functions:
             _write(os.path.join(mdef, "functions.tmdl"), functions)
         return mdef
+
+    def test_a_expand_4_case_insensitive_indexes_bound_walks(self):
+        refs = [f"fn{i}()" for i in range(150, 200)]
+        expression = " + ".join(refs)
+        mdef = self._model(
+            f"table Sales\n\tmeasure Total = {expression}\n",
+            "".join(f"function Fn{i} = () => {i}\n" for i in range(200)),
+        )
+        model = tmdl.load_model(mdef, root=os.path.dirname(self.project.mirror_model))
+        class CountingDict(dict):
+            yields = 0
+
+            def items(self):
+                for item in super().items():
+                    self.yields += 1
+                    yield item
+
+        expected = {
+            "verb": "expand", "project": self.project.name, "measure": "Total",
+            "measures": ["Total"], "functions": [f"Fn{i}" for i in range(150, 200)],
+            "dax": "\n".join(["DEFINE", f"MEASURE 'Sales'[Total] = {expression}"]
+                             + [f"FUNCTION Fn{i} = () => {i}" for i in range(150, 200)]),
+        }
+        # Use requested spelling at the resolver seam. The normal resolver
+        # canonicalizes names before expand sees them, avoiding this fallback.
+        real_resolver = expand.deps.Resolver
+
+        def resolver(model):
+            resolved = real_resolver(model)
+            resolved.functions = {name: name for name in resolved.functions}
+            return resolved
+
+        self.assertEqual(len(model.functions), 200)
+        for index in ("functions", "docs"):
+            with self.subTest(index=index):
+                candidate = copy(model)
+                if index == "functions":
+                    counted = CountingDict(model.functions)
+                    candidate.functions = counted
+                else:
+                    docs = {}
+                    candidate.functions = {}
+                    for i, name in enumerate(model.functions):
+                        path = f"Function{i}.tmdl"
+                        doc = tmdl.parse(path.lower(), f"function {name} = () => {i}\n")
+                        docs[path] = doc
+                        candidate.functions[name] = doc.nodes[0]
+                    counted = CountingDict(docs)
+                    candidate.docs = counted
+                with patch.object(tmdl, "load_model", return_value=candidate):
+                    if index == "functions":
+                        with patch.object(expand.deps, "Resolver", side_effect=resolver):
+                            actual = expand.run(self.ws, self.project, "Total")
+                    else:
+                        actual = expand.run(self.ws, self.project, "Total")
+                self.assertEqual(actual, expected)
+                self.assertLessEqual(counted.yields, 250)
+
+        with self.subTest(parity="exact first, fallback first, no alias deduplication"):
+            mdef = self._model(
+                "table Sales\n\tmeasure Total = collide() + ALIAS() + COLLIDE()\n",
+                "function First = () => 1\nfunction Second = () => 2\n",
+            )
+            candidate = tmdl.load_model(mdef, root=os.path.dirname(self.project.mirror_model))
+            first, second = candidate.functions["First"], candidate.functions["Second"]
+            candidate.functions = {"Collide": first, "COLLIDE": second, "Alias": first}
+
+            def colliding_resolver(model):
+                resolved = real_resolver(model)
+                resolved.functions = {"collide": "collide", "alias": "ALIAS"}
+                return resolved
+
+            with patch.object(tmdl, "load_model", return_value=candidate), \
+                    patch.object(expand.deps, "Resolver", side_effect=colliding_resolver):
+                actual = expand.run(self.ws, self.project, "Total")
+                self.assertEqual(actual["functions"], ["First", "First"])
+                self.assertTrue(actual["dax"].endswith("FUNCTION First = () => 1\nFUNCTION First = () => 1"))
+            with patch.object(tmdl, "load_model", return_value=candidate):
+                actual = expand.run(self.ws, self.project, "Total")
+                self.assertEqual(actual["functions"], ["Second", "First"])
 
     def test_expand_walks_functions_and_keeps_dax(self):
         self._model(
@@ -244,6 +325,38 @@ class FollowupAuthorTests(unittest.TestCase):
             rewrite._unused(expr)
         self.assertEqual(unused.exception.code, "REFUSED")
         self.assertEqual(unused.exception.detail, "unused-var rewrite did not keep the rest of the expression")
+
+    def test_a_scripts_4_expression_only_bounds_node_and_region_visits(self):
+        rel = "tables/Sales.tmdl"
+        before = "table Sales\n" + "".join(f"\tmeasure M{i} = 1\n" for i in range(200))
+        after = before.replace(" = 1\n", " = 2\n", 50)
+        expected = {("Sales", f"M{i}"): "2" for i in range(50)}
+        for old, new, edits in (
+            (before, after, {**expected, ("Sales", "missing"): "2"}),
+            (before, after, {**expected, ("Sales", "m0"): "2"}),
+            (before, after, {**expected, ("Sales", "M0"): "3"}),
+            (before, after.replace("M99", "Renamed"), expected),
+            (before + "\tmeasure M0 = 1\n", after + "\tmeasure M0 = 2\n", expected),
+        ):
+            with self.subTest(parity=(len(old), len(new), list(edits.items())[-1])):
+                self.assertFalse(scripts._expressions_only(rel, old, new, edits))
+
+        yielded = []
+
+        class CountingList(list):
+            def __iter__(self):
+                for item in super().__iter__():
+                    yielded.append(None)
+                    yield item
+
+        docs = [tmdl.parse(rel, text) for text in (before, after)]
+        for doc in docs:
+            self.assertEqual((len(doc.nodes), len(doc.regions)), (201, 200))
+            doc.nodes = CountingList(doc.nodes)
+            doc.regions = CountingList(doc.regions)
+        with patch.object(tmdl, "parse", side_effect=docs):
+            self.assertTrue(scripts._expressions_only(rel, before, after, expected))
+        self.assertLessEqual(len(yielded), 1253)
 
     def test_script_export_then_apply_is_nothing_to_change(self):
         self._model(

@@ -59,6 +59,7 @@ public static class Refresh
         var tables = req.StrList("tables");
         string dbName;
         var names = new List<string>();
+        var distinctTables = new List<TableMeta>();
         // One entry per distinct object (database, table, partition); multiplicity is
         // retained so a bare name shared by distinct objects can be suppressed (E13-4).
         var candidates = new List<string>();
@@ -87,8 +88,13 @@ public static class Refresh
                     ctx.LogText("refresh unsupported table=" + Dax.Cap(name, 128) + " reason=" + reason);
                     return Ctx.Ok("refresh", new JsonObject { ["status"] = "UNSUPPORTED" });
                 }
+                var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tm in resolved)
-                    if (!names.Contains(tm!.Name)) names.Add(tm.Name);
+                {
+                    if (!seen.Add(tm!.Name)) continue;
+                    names.Add(tm.Name);
+                    distinctTables.Add(tm);
+                }
             }
             Allow(candidates, dbName);
             if (names.Count == 0)
@@ -101,11 +107,9 @@ public static class Refresh
             }
             else
             {
-                foreach (var n in names)
+                foreach (var tm in distinctTables)
                 {
-                    Allow(candidates, n);
-                    var tm = conn.Meta.FindTable(n);
-                    if (tm == null) continue;
+                    Allow(candidates, tm.Name);
                     foreach (var p in tm.Partitions) Allow(candidates, p.Name);
                 }
             }
