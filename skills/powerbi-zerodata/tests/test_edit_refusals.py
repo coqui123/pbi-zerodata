@@ -1153,5 +1153,23 @@ class FencedMatrixIsolationProbeTests(unittest.TestCase):
                         "fenced matrix reuses one workspace")
 
 
+class T310T3916WitnessTests(unittest.TestCase):
+    def test_pure_tests_are_outside_edit_refusal_class(self):
+        import ast
+        import inspect
+
+        refusal_class = ast.parse(inspect.getsource(EditRefusalTests)).body[0]
+        methods = {node.name for node in refusal_class.body if isinstance(node, ast.FunctionDef)}
+        pure_tests = {
+            "test_fenced_siblings_are_disjoint_for_move_delete_and_property_edit",
+            "test_fenced_description_across_blank_line_moves_and_deletes_with_target",
+            "test_property_insert_at_unterminated_eof_preserves_eol",
+            "test_block_span_requires_parser_span_but_accepts_first_parsed_node",
+            "test_fenced_block_at_eof_includes_properties_and_children",
+            "test_opposing_relationship_flags",
+        }
+        self.assertEqual(sorted(methods & pure_tests), [])
+
+
 if __name__ == "__main__":
     unittest.main()

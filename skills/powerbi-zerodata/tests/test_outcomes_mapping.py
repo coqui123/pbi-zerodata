@@ -417,5 +417,17 @@ class McpLauncherProbeTests(unittest.TestCase):
             fake_bounded(["wrong-python", "-I", "wrong-cli.py", "--help"])
 
 
+class T310T4312WitnessTests(unittest.TestCase):
+    def test_class_setup_builds_template(self):
+        import ast
+        import inspect
+
+        source = inspect.getsource(OutcomeMappingTests)
+        test_class = ast.parse(source).body[0]
+        methods = {node.name for node in test_class.body if isinstance(node, ast.FunctionDef)}
+        self.assertIn("setUpClass", methods)
+        self.assertIn("_template", source)
+
+
 if __name__ == "__main__":
     unittest.main()

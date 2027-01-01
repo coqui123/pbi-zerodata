@@ -192,5 +192,30 @@ class ConsumerRefusalTests(unittest.TestCase):
         self.assertNotIn("--add", out.get("next", ""))
 
 
+class T310T3916WitnessTests(unittest.TestCase):
+    def test_malformed_json_uses_project_context_manager(self):
+        import ast
+        import inspect
+        import textwrap
+
+        refusal_class = ast.parse(inspect.getsource(ConsumerRefusalTests)).body[0]
+        project = next(
+            node for node in refusal_class.body
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == "_project"
+        )
+        decorated = any(
+            isinstance(decorator, ast.Name) and decorator.id == "contextmanager"
+            for decorator in project.decorator_list
+        )
+        explicit = any(
+            isinstance(node, ast.ClassDef)
+            and any(isinstance(member, ast.FunctionDef) and member.name == "__enter__" for member in node.body)
+            for node in ast.walk(project)
+        )
+        self.assertTrue(decorated or explicit, "_project must provide a context manager")
+        source = inspect.getsource(ConsumerRefusalTests.test_malformed_json_structure_and_entry_refuse)
+        self.assertIn("with self._project()", source)
+
+
 if __name__ == "__main__":
     unittest.main()

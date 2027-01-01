@@ -653,5 +653,26 @@ class BaselinePreservationProbeTests(unittest.TestCase):
         self.assertIn("assertEqual(reloaded, loaded)", source)
 
 
+class T310T4810WitnessTests(unittest.TestCase):
+    def test_baseline_boundary_builds_entries_once(self):
+        import ast
+        import inspect
+        import textwrap
+
+        source = inspect.getsource(CioutJUnitFingerprintingTests.test_baseline_size_boundary_and_preservation)
+        boundary_ranges = [
+            node.args[0].value
+            for node in ast.walk(ast.parse(textwrap.dedent(source)))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "range"
+            and len(node.args) == 1
+            and not node.keywords
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value in (14084, 14085)
+        ]
+        self.assertEqual(boundary_ranges, [14084])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1649,5 +1649,17 @@ class OracleDecoyProbeTests(unittest.TestCase):
         self.assertEqual(schema_verbs(bad_utf8), ({"check"}, set()))
 
 
+class T310T3916WitnessTests(unittest.TestCase):
+    def test_contract_schema_load_is_in_class_setup(self):
+        import ast
+        import inspect
+
+        contract_class = ast.parse(inspect.getsource(ContractVerbTests)).body[0]
+        methods = {node.name: ast.unparse(node) for node in contract_class.body if isinstance(node, ast.FunctionDef)}
+        self.assertIn("contract.schema.json", methods.get("setUpClass", ""))
+        self.assertNotIn("contract.schema.json", methods["test_group_key_single_shapes_and_mixed_union"])
+        self.assertNotIn("contract.schema.json", methods["test_every_dispatch_verb_is_in_the_schema_and_the_contract"])
+
+
 if __name__ == "__main__":
     unittest.main()
