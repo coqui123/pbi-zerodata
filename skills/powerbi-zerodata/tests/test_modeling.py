@@ -364,6 +364,44 @@ def check_lint_casing(check):
           f"lint casing (5): ambiguous 'sales' keeps the caller's spelling: {hits(texts)}")
 
 
+def check_lint_work_counts(check):
+    from pbz import lint
+
+    names = [f"T{i}" for i in range(9)] + ["Date"]
+    texts = {f"tables/{name}.tmdl": f"table {name}\n\tcolumn Key\n\t\tdataType: string\n"
+             for name in names}
+    texts["tables/T0.tmdl"] += "".join(
+        f"\tmeasure M{i} = COUNTROWS(ALL('T0'))\n" for i in range(20))
+    texts["relationships.tmdl"] = "".join(
+        f"relationship R{i}\n\tfromColumn: {source}.Key\n\ttoColumn: {target}.Key\n"
+        for i, (source, target) in enumerate(zip(names, names[1:])))
+    texts["relationships.tmdl"] += "".join(
+        f"relationship Inactive{i}\n\tfromColumn: T0.Key\n\ttoColumn: T1.Key\n\tisActive: false\n"
+        for i in range(91))
+    model = tmdl.load_model("", texts)
+    visits = 0
+
+    class CountedRelationships(list):
+        def __iter__(self):
+            nonlocal visits
+            for relationship in super().__iter__():
+                visits += 1
+                yield relationship
+
+    model.relationships = CountedRelationships(model.relationships)
+    with patch.object(lint.lexers, "lex_dax", wraps=lint.lexers.lex_dax) as lex:
+        findings = lint.run(model)
+    expected = [
+        {"severity": "warning", "code": "EXPANDED_TABLE_CLEARS_DATE", "where": f"T0[M{i}]",
+         "message": "ALL('T0') also clears filters on Date through the expanded table. "
+                    "Scope it to columns or use ALLSELECTED for the selected window."}
+        for i in range(20)
+    ]
+    check(findings == expected, f"A-lint-3 exact findings: {findings}")
+    check(lex.call_count == 20, f"A-lint-3 lex calls: {lex.call_count} (want 20)")
+    check(visits <= 300, f"A-lint-3 relationship visits: {visits} (want <= 300)")
+
+
 def check_lint_short_substring(check):
     from pbz import lint
 
@@ -856,6 +894,7 @@ def _main_scenario() -> int:
     check_param_types(check)
     check_unknown_equals_prop(check)
     check_unstated_compat(check)
+    check_lint_work_counts(check)
     check_lint_casing(check)
     check_lint_short_substring(check)
     check_lint_unknown_ref(check)

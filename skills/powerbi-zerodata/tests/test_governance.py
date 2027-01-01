@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,6 +43,114 @@ def _push_problems(res) -> list[str]:
     return problems
 
 
+def check_translation_import_parse_count(check):
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = common.Workspace(tmp)
+        project = common.Project(ws, "Synthetic")
+        root = Path(project.mirror_model) / "definition"
+        (root / "cultures").mkdir(parents=True)
+        (root / "tables").mkdir()
+        (root / "model.tmdl").write_text("model Model\n", encoding="utf-8", newline="")
+        (root / "tables/Sales.tmdl").write_text(
+            "table Sales\n" + "".join(f"\tmeasure M{i} = 1\n" for i in range(24)),
+            encoding="utf-8", newline="")
+        model = tmdl.load_model(str(root))
+        fr = root / "cultures/fr-FR.tmdl"
+        header = "cultureInfo fr-FR\n\ttranslations\n\t\tmodel Model\n\t\t\ttable Sales\n"
+        body = "".join(f"\t\t\t\tmeasure M{i}\n" for i in range(24))
+        fr.write_text(header + body, encoding="utf-8", newline="")
+        path = Path(tmp) / "translations.json"
+
+        def row(i, value, prop="caption", culture="fr-FR"):
+            return {"culture": culture, "objectType": "measure", "table": "Sales",
+                    "object": f"M{i}", "property": prop, "value": value}
+
+        def run(rows):
+            path.write_text(json.dumps({"version": 1, "translations": rows}), encoding="utf-8")
+            return gv.translation_import(ws, project, str(path))
+
+        fence_value = "``` table Synthetic"
+        values = [fence_value] + [f"Caption {i}" for i in range(1, 24)]
+        with patch.object(gv, "_model", return_value=(str(root), model)):
+            with patch.object(gv.tmdl, "parse", wraps=tmdl.parse) as parse:
+                result = run([row(i, value) for i, value in enumerate(values)])
+            golden = header + "".join(
+                f"\t\t\t\tmeasure M{i}\n\t\t\t\t\tcaption: {value}\n"
+                for i, value in enumerate(values))
+            check(result["translations"] == 24 and fr.read_bytes() == golden.encode("utf-8"),
+                  "A-gov-2 exact culture bytes including fence-like caption")
+            doc = tmdl.parse("cultures/fr-FR.tmdl", fr.read_text(encoding="utf-8"))
+            check(not doc.unclosed_fence and [(n.name, n.props.get("caption")) for n in doc.nodes
+                                             if n.kind == "measure"] ==
+                  [(f"M{i}", value) for i, value in enumerate(values)],
+                  "A-gov-2 structure and captions after reparsing")
+            check(parse.call_count == 1, f"A-gov-2 culture parses: {parse.call_count} (want 1)")
+
+            de = root / "cultures/de-DE.tmdl"
+            de_header = "cultureInfo de-DE\n\ttranslations\n\t\tmodel Model\n"
+            de.write_text(de_header, encoding="utf-8", newline="")
+            with patch.object(gv.tmdl, "parse", wraps=tmdl.parse) as parse_missing:
+                run([row(0, "First"), row(1, "New object", culture="de-DE"),
+                     row(0, "Description", prop="description"), row(0, "Last"),
+                     row(1, values[1])])
+            expected_fr = golden.replace(f"\t\t\t\t\tcaption: {fence_value}\n",
+                                         "\t\t\t\t\tdescription: Description\n\t\t\t\t\tcaption: Last\n")
+            expected_de = de_header + "\t\t\ttable Sales\n\t\t\t\tmeasure M1\n\t\t\t\t\tcaption: New object\n"
+            check(fr.read_bytes() == expected_fr.encode("utf-8") and de.read_bytes() == expected_de.encode("utf-8"),
+                  "A-gov-2 exact bytes for interleaved cultures, insertion order and duplicate row")
+            check(parse_missing.call_count == 4,
+                  f"A-gov-2 two cultures and two missing ancestors: {parse_missing.call_count} parses (want 4)")
+
+            for caption, duplicates, expected in (
+                ("", ("v ", "v"), "v "),
+                ("\t\t\t\t\tcaption: v  \n", ("w", "v"), "v"),
+                ("\t\t\t\t\tcaption\n", ("v ", "v"), "v "),
+            ):
+                measure = header + "\t\t\t\tmeasure M0\n"
+                fr.write_bytes((measure + caption).encode("utf-8"))
+                run([row(0, value) for value in duplicates])
+                check(fr.read_bytes() == (measure + f"\t\t\t\t\tcaption: {expected}\n").encode("utf-8"),
+                      f"A-gov-2 exact bytes for duplicate rows {duplicates!r} over {caption!r}")
+
+            measure = header + "\t\t\t\tmeasure M0"
+            caption = row(0, "Caption")
+            description = row(0, "Description", prop="description")
+            # Sequential insertion puts each new property immediately after the declaration.
+            for newline, ending in (("\n", "\n"), ("\n", ""), ("\r\n", "\r\n")):
+                declaration = measure.replace("\n", newline)
+                for rows, properties in (
+                    ([caption, description], ("description: Description", "caption: Caption")),
+                    ([description, caption], ("caption: Caption", "description: Description")),
+                ):
+                    fr.write_bytes((declaration + ending).encode("utf-8"))
+                    run(rows)
+                    expected = declaration + newline + "".join(
+                        f"\t\t\t\t\t{prop}{newline}" for prop in properties)
+                    check(fr.read_bytes() == expected.encode("utf-8"),
+                          f"A-gov-2 two inserted properties with {newline=!r}, {ending=!r}, "
+                          f"first property {rows[0]['property']}")
+
+            de.write_text("model Model\n", encoding="utf-8", newline="")
+            broken_fr = header + body + "\t\t\t\tannotation Broken = ```\n"
+            fr.write_text(broken_fr, encoding="utf-8", newline="")
+            earlier = row(0, "Earlier refusal")
+            later = row(1, "Later refusal", culture="de-DE")
+            for rows, expected in (
+                ([later], ("BAD_REQUEST", "culture de-DE has no cultureInfo declaration")),
+                ([earlier, later], ("REFUSED", "unclosed TMDL expression fence")),
+            ):
+                tracked = (fr, de, root / "model.tmdl")
+                before = [file.read_bytes() for file in tracked]
+                try:
+                    run(rows)
+                except PbzError as exc:
+                    check((exc.code, exc.detail) == expected, f"A-gov-2 competing errors: {exc}")
+                else:
+                    check(False, f"A-gov-2 expected translation refusal: {expected}")
+                check([file.read_bytes() for file in tracked] == before,
+                      "A-gov-2 refused import changed culture or model bytes")
+
+
 def _unwind_patches(fn):
     def wrapper(*args, **kwargs):
         try:
@@ -59,6 +168,8 @@ def main() -> int:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check_translation_import_parse_count(check)
 
     check(_push_problems({"result": "PUSHED", "findings": []}),
           "TOM witness: push accepted without TOM evidence")

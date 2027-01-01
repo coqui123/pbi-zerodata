@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -104,9 +105,17 @@ public static class Program
             _emitClaimed = true;
             try
             {
-                var bytes = Encoding.UTF8.GetBytes(response.ToJsonString(OutOptions));
+                var buffer = new ArrayBufferWriter<byte>();
+                using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+                {
+                    Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                    Indented = false,
+                    MaxDepth = 64
+                });
+                response.WriteTo(writer, OutOptions);
+                writer.Flush();
                 _stdout ??= Console.OpenStandardOutput();
-                _stdout.Write(bytes, 0, bytes.Length);
+                _stdout.Write(buffer.WrittenSpan);
                 _stdout.Flush();
                 _emitted = true;
                 return true;

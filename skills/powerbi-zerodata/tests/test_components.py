@@ -17,6 +17,8 @@ import sys
 import tempfile
 import types
 import subprocess
+import time
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +30,12 @@ from pbz import author, common, components, filters, mirror, pbircheck, usage, v
 from pbz.common import PbzError  # noqa: E402
 
 
+_load_count = 0
+
+
 def load(path):
+    global _load_count
+    _load_count += 1
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
@@ -136,6 +143,211 @@ def live_validator_lane(check, tmp, required):
         print("note: live vendor validation unavailable (required lane fails closed)")
 
 
+def check_filter_document_reads(check):
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = common.Workspace(tmp)
+        project = common.Project(ws, "Synthetic")
+        model = Path(project.mirror_model) / "definition"
+        (model / "tables").mkdir(parents=True)
+        (model / "tables/Sales.tmdl").write_text(
+            "table Sales\n\tcolumn Region\n\t\tdataType: string\n", encoding="utf-8")
+        definition = Path(project.mirror_report) / "definition"
+        paths = ["report.json", "pages/p1/page.json", "pages/p2/page.json",
+                 "pages/p1/visuals/v1/visual.json", "pages/p2/visuals/v2/visual.json"]
+        for relative in paths:
+            path = definition / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}", encoding="utf-8-sig" if relative == "report.json" else "utf-8")
+        sibling = definition / paths[-1]
+        sibling.write_text('{"filterConfig":{"filters":[{"name":"occupied"}]}}', encoding="utf-8")
+        docs = sum(path.name in {"report.json", "page.json", "visual.json"}
+                   for path in definition.rglob("*.json"))
+        with patch.object(filters, "_id", side_effect=["occupied", "new_filter"]), \
+                patch.object(filters, "read_text_checked", wraps=filters.read_text_checked) as read:
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        report = definition / "report.json"
+        expected_result = {
+            "verb": "filter", "action": "add", "scope": "report", "name": "new_filter",
+            "field": "'Sales'[Region]", "type": "Categorical", "condition": "in ('North')",
+            "next": "pbz validate, then pbz push --reload (report-only change)",
+            "files": [report.relative_to(ws.mirror).as_posix()],
+        }
+        expected_filter = {
+            "name": "new_filter",
+            "field": {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Region"}},
+            "type": "Categorical",
+            "filter": {"Version": 2, "From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+                       "Where": [{"Condition": {"In": {
+                           "Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": "s"}},
+                                                       "Property": "Region"}}],
+                           "Values": [[{"Literal": {"Value": "'North'"}}]],
+                       }}}]},
+            "howCreated": "User",
+        }
+        expected_doc = {"filterConfig": {"filters": [expected_filter]}}
+        golden = (json.dumps(expected_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8-sig")
+        check(result == expected_result, f"A-filters-3 exact result and sibling-name collision: {result}")
+        check(report.read_bytes() == golden, "A-filters-3 exact report bytes and BOM")
+        expected_reads = 2 * docs + 1 if os.name == "nt" else docs + 1
+        check(read.call_count == expected_reads,
+              f"A-filters-3 definition reads: {read.call_count} (want {expected_reads})")
+        actual_paths = [Path(call.args[0]).relative_to(definition).as_posix() for call in read.call_args_list]
+        final_reads = actual_paths[docs:]
+        check(sorted(actual_paths[:docs]) == sorted(paths) and
+              (sorted(final_reads[:-2]) == sorted(paths[1:]) and final_reads[-2:] == ["report.json"] * 2
+               if os.name == "nt" else final_reads == ["report.json"]),
+              f"A-filters-3 document read paths: {actual_paths}")
+
+        build_filter = filters.build
+        intervening_doc = {"marker": "intervening edit", "filterConfig": {"filters": [{"name": "intervening"}]}}
+        intervening_text = json.dumps(intervening_doc)
+
+        def build_after_edit(*args, **kwargs):
+            report.write_text(intervening_text, encoding="utf-8-sig")
+            return build_filter(*args, **kwargs)
+
+        with patch.object(filters, "build", side_effect=build_after_edit), \
+                patch.object(filters, "_id", side_effect=["new_filter", "invalid_edit_filter"]):
+            report.write_text("{}", encoding="utf-8-sig")
+            filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+            intervening_doc["filterConfig"]["filters"].append(expected_filter)
+            check(json.loads(report.read_text(encoding="utf-8-sig")) == intervening_doc,
+                  "A-filters-3 preserves intervening report content")
+
+            intervening_text = "{"
+            try:
+                filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+            except json.JSONDecodeError:
+                pass
+            else:
+                check(False, "A-filters-3 invalid intervening report accepted")
+            check(report.read_text(encoding="utf-8-sig") == intervening_text,
+                  "A-filters-3 invalid intervening report was overwritten")
+
+        sibling_edit = '{"marker":"intervening edit","filterConfig":{"filters":[{"name":"new_filter"}]}}'
+
+        def build_after_sibling_edit(*args, **kwargs):
+            sibling.write_text(sibling_edit, encoding="utf-8")
+            return build_filter(*args, **kwargs)
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_sibling_edit), \
+                patch.object(filters, "_id", side_effect=["new_filter", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision added during build")
+        check(sibling.read_bytes() == sibling_edit.encode("utf-8"), "A-filters-3 preserves intervening sibling bytes")
+        check(json.loads(report.read_text(encoding="utf-8-sig")) ==
+              {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
+              "A-filters-3 writes only the replacement name to avoid a duplicate")
+
+        read_text = filters.read_text_checked
+        late_report = {"marker": "edited during sibling reread",
+                       "filterConfig": {"filters": [{"name": "target_name"}]}}
+
+        def read_after_target_edit(path, *args, **kwargs):
+            result = read_text(path, *args, **kwargs)
+            if Path(path) == sibling and result[0] == sibling_edit:
+                report.write_text(json.dumps(late_report), encoding="utf-8-sig")
+            return result
+
+        report.write_text("{}", encoding="utf-8-sig")
+        sibling.write_text("{}", encoding="utf-8")
+        with patch.object(filters, "build", side_effect=build_after_sibling_edit), \
+                patch.object(filters, "read_text_checked", side_effect=read_after_target_edit), \
+                patch.object(filters, "_id", side_effect=["new_filter", "target_name", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 avoids a name added during sibling reread")
+        late_report["filterConfig"]["filters"].append(dict(expected_filter, name="replacement_filter"))
+        check(json.loads(report.read_text(encoding="utf-8-sig")) == late_report,
+              "A-filters-3 preserves target content added during sibling reread and appends the filter")
+
+        def build_after_restored_mtime_edit(*args, **kwargs):
+            before = sibling.stat()
+            sibling.write_text(sibling_edit.replace("new_filter", "mtime_edit"), encoding="utf-8")
+            os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = sibling.stat()
+            if os.name != "nt" and after.st_ctime_ns == before.st_ctime_ns:
+                time.sleep(1.01)  # Allow coarse filesystem timestamps to advance.
+                os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = sibling.stat()
+            check((after.st_mtime_ns, after.st_size, after.st_ino) ==
+                  (before.st_mtime_ns, before.st_size, before.st_ino),
+                  "A-filters-3 sibling edit retains mtime, size and inode")
+            if os.name != "nt":
+                check(after.st_ctime_ns != before.st_ctime_ns, "A-filters-3 sibling edit changes ctime")
+            return build_filter(*args, **kwargs)
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_restored_mtime_edit), \
+                patch.object(filters, "_id", side_effect=["mtime_edit", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision after mtime restoration")
+        check(json.loads(sibling.read_text(encoding="utf-8"))["filterConfig"]["filters"] ==
+              [{"name": "mtime_edit"}] and json.loads(report.read_text(encoding="utf-8-sig")) ==
+              {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
+              "A-filters-3 avoids a persisted duplicate after mtime restoration")
+
+        late_report = {"marker": "edited during name regeneration",
+                       "filterConfig": {"filters": [{"name": "replacement_filter"}]}}
+        candidates = iter(["mtime_edit", "replacement_filter", "final_filter"])
+
+        def id_after_target_edit():
+            name = next(candidates)
+            if name == "replacement_filter":
+                report.write_text(json.dumps(late_report), encoding="utf-8-sig")
+            return name
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "_id", side_effect=id_after_target_edit):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "final_filter", "A-filters-3 regenerates a collision added during replacement")
+        late_report["filterConfig"]["filters"].append(dict(expected_filter, name="final_filter"))
+        check(json.loads(report.read_text(encoding="utf-8-sig")) == late_report,
+              "A-filters-3 preserves intervening target content and writes distinct names")
+
+        created = definition / "pages/p3/page.json"
+        created_text = '{"filterConfig":{"filters":[{"name":"created_name"}]}}'
+
+        def build_after_sibling_creation(*args, **kwargs):
+            created.parent.mkdir()
+            created.write_text(created_text, encoding="utf-8")
+            return build_filter(*args, **kwargs)
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_sibling_creation), \
+                patch.object(filters, "_id", side_effect=["created_name", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision in a new sibling")
+        check(created.read_bytes() == created_text.encode("utf-8"), "A-filters-3 preserves newly created sibling bytes")
+        check(json.loads(report.read_text(encoding="utf-8-sig")) ==
+              {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
+              "A-filters-3 writes the replacement name when a sibling is created")
+
+        def build_after_sibling_deletion(*args, **kwargs):
+            created.unlink()
+            return build_filter(*args, **kwargs)
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_sibling_deletion), \
+                patch.object(filters, "_id", side_effect=["created_name"]), \
+                patch.object(filters, "read_text_checked", wraps=filters.read_text_checked) as read:
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "created_name", "A-filters-3 ignores names from deleted siblings")
+        check(not created.exists(), "A-filters-3 leaves the deleted sibling absent")
+        check(sum(Path(call.args[0]) == created for call in read.call_args_list) == 1,
+              "A-filters-3 reads the deleted sibling only during preflight")
+
+        report.write_bytes(golden)
+        sibling.write_text("{", encoding="utf-8")
+        try:
+            filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        except PbzError as exc:
+            expected = sibling.relative_to(ws.mirror).as_posix()
+            check((exc.code, exc.detail) == ("REFUSED", expected), f"A-filters-3 bad sibling: {exc}")
+        else:
+            check(False, "A-filters-3 invalid sibling accepted")
+
+
 def main() -> int:
     page_snapshot_witness()
     fails: list[str] = []
@@ -143,6 +355,8 @@ def main() -> int:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check_filter_document_reads(check)
 
     def tree_snapshot():
         # Every file (by content hash) and every directory under the mirror and the real project, so an
@@ -224,27 +438,43 @@ def main() -> int:
             if f in ("page.json", "visual.json", "report.json"):
                 names += [x["name"] for x in (load(os.path.join(root_, f)).get("filterConfig") or {}).get("filters", [])]
     check(len(names) == len(set(names)), f"filter names not unique across the report: {names}")
-    copies = {load(os.path.join(pdir, new, "visuals", v, "visual.json")).get("visual", {}).get("visualType", "group"): v
-              for v in dst_v}
-    gid = next(v for v in dst_v if "visualGroup" in load(os.path.join(pdir, new, "visuals", v, "visual.json")))
-    kids = [v for v in dst_v if load(os.path.join(pdir, new, "visuals", v, "visual.json")).get("parentGroupName") == gid]
+    copy_load_start = _load_count
+    docs = {v: load(vpath(new, v)) for v in dst_v}
+    copies = {doc.get("visual", {}).get("visualType", "group"): v for v, doc in docs.items()}
+    gid = next(v for v, doc in docs.items() if "visualGroup" in doc)
+    kids = [v for v, doc in docs.items() if doc.get("parentGroupName") == gid]
     check(len(kids) == 2, f"group children not re-parented: {kids}")
     inter = cp.get("visualInteractions") or []
     check(len(inter) == 1 and inter[0]["source"] in dst_v and inter[0]["target"] in dst_v
           and inter[0]["type"] == "HighlightFilter", f"interactions: {inter}")
-    btn = load(os.path.join(pdir, new, "visuals", copies["actionButton"], "visual.json"))
+    btn = docs[copies["actionButton"]]
     nav = btn["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["navigationSection"]["expr"]["Literal"]["Value"]
     check(nav == f"'{new}'" and r.get("links_to_copy") == 1, f"self link not retargeted: {nav} {r}")
+    copy_loads_before_source = _load_count - copy_load_start
     orig = load(vpath("p1", "v_btn"))["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["navigationSection"]
     check(orig["expr"]["Literal"]["Value"] == "'p1'", "the original's link changed")
-    sl = load(os.path.join(pdir, new, "visuals", copies["slicer"], "visual.json"))
+    copy_load_resume = _load_count
+    sl = docs[copies["slicer"]]
     check(sl["visual"]["syncGroup"]["groupName"] == "period" and "kept" in r.get("sync_groups", ""), f"sync group kept: {r}")
-    tb = load(os.path.join(pdir, new, "visuals", copies["tableEx"], "visual.json"))
+    tb = docs[copies["tableEx"]]
     check(tb["filterConfig"]["filters"][0]["name"] not in before_names, "visual filter kept its name")
+    copy_loads = copy_loads_before_source + _load_count - copy_load_resume
+    check(copy_loads == len(dst_v),
+          f"T40-8 copy-page loads: {copy_loads} (want {len(dst_v)}, group at {dst_v.index(gid) + 1})")
     check(any("bookmarks are not copied" in n for n in r["notes"]), f"notes: {r}")
     r2 = components.copy_page(ws, project, "Overview", "Overview Solo", independent_slicers=True, after="Detail")
-    sl2 = next(load(os.path.join(pdir, r2["id"], "visuals", v, "visual.json")) for v in os.listdir(os.path.join(pdir, r2["id"], "visuals"))
-               if load(os.path.join(pdir, r2["id"], "visuals", v, "visual.json")).get("visual", {}).get("visualType") == "slicer")
+    solo_order = os.listdir(os.path.join(pdir, r2["id"], "visuals"))
+    solo_load_start = _load_count
+    for v in solo_order:
+        candidate = load(vpath(r2["id"], v))
+        if candidate.get("visual", {}).get("visualType") == "slicer":
+            sl2 = candidate
+            break
+    else:
+        raise StopIteration
+    solo_loads = _load_count - solo_load_start
+    solo_expected = solo_order.index(sl2["name"]) + 1
+    check(solo_loads == solo_expected, f"T40-8 slicer loads: {solo_loads} (want {solo_expected})")
     meta = load(os.path.join(pdir, "pages.json"))
     check(sl2["visual"]["syncGroup"]["groupName"] != "period" and meta["pageOrder"][meta["pageOrder"].index(dt["id"]) + 1] == r2["id"],
           f"independent slicers / after: {sl2['visual']['syncGroup']}")
@@ -270,8 +500,16 @@ def main() -> int:
     g = components.copy_visual(ws, project, "Overview", "g_kpis", to_page="Old Page")
     gdir = os.path.join(pdir, "p2", "visuals")
     gdoc = load(os.path.join(gdir, g["id"], "visual.json"))
-    ch = [load(os.path.join(gdir, x, "visual.json")) for x in os.listdir(gdir)
-          if load(os.path.join(gdir, x, "visual.json")).get("parentGroupName") == g["id"]]
+    group_entries = os.listdir(gdir)
+    group_load_start = _load_count
+    ch = []
+    for x in group_entries:
+        candidate = load(os.path.join(gdir, x, "visual.json"))
+        if candidate.get("parentGroupName") == g["id"]:
+            ch.append(candidate)
+    group_loads = _load_count - group_load_start
+    group_expected = len(group_entries)
+    check(group_loads == group_expected, f"T40-8 group loads: {group_loads} (want {group_expected})")
     offs = sorted((c["position"]["x"] - gdoc["position"]["x"], c["position"]["y"] - gdoc["position"]["y"]) for c in ch)
     check(g["copied"] == 3 and len(ch) == 2 and offs == [(10.0, 10.0), (210.0, 10.0)], f"group copy offsets: {g} {offs}")
     p = components.copy_visual(ws, project, "Overview", "v_bar", pos="20,500,300,200")
