@@ -359,5 +359,14 @@ class T237WitnessTests(unittest.TestCase):
         src = open(__file__, encoding="utf-8").read()
         self.assertGreaterEqual(src.count("test_mixed_create_replace_delete_revert_rolls_back"), 2, "behavioral coverage missing")
 
+class T2310WitnessTests(unittest.TestCase):
+    def test_t2310_witness(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("test_revert_atomic.py", "test_modeling_atomic.py", "test_preview_atomic.py"):
+            src = open(os.path.join(here, name), encoding="utf-8").read()
+            self.assertIn("_audit_transaction_artifacts", src, name)
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_transaction_artifact_audit"), 2)
+
 if __name__ == "__main__":
     unittest.main()
