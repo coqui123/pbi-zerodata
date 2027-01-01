@@ -50,15 +50,15 @@ def check_translation_import_parse_count(check):
         root = Path(project.mirror_model) / "definition"
         (root / "cultures").mkdir(parents=True)
         (root / "tables").mkdir()
-        (root / "model.tmdl").write_text("model Model\n", encoding="utf-8")
+        (root / "model.tmdl").write_text("model Model\n", encoding="utf-8", newline="")
         (root / "tables/Sales.tmdl").write_text(
             "table Sales\n" + "".join(f"\tmeasure M{i} = 1\n" for i in range(24)),
-            encoding="utf-8")
+            encoding="utf-8", newline="")
         model = tmdl.load_model(str(root))
         fr = root / "cultures/fr-FR.tmdl"
         header = "cultureInfo fr-FR\n\ttranslations\n\t\tmodel Model\n\t\t\ttable Sales\n"
         body = "".join(f"\t\t\t\tmeasure M{i}\n" for i in range(24))
-        fr.write_text(header + body, encoding="utf-8")
+        fr.write_text(header + body, encoding="utf-8", newline="")
         path = Path(tmp) / "translations.json"
 
         def row(i, value, prop="caption", culture="fr-FR"):
@@ -88,7 +88,7 @@ def check_translation_import_parse_count(check):
 
             de = root / "cultures/de-DE.tmdl"
             de_header = "cultureInfo de-DE\n\ttranslations\n\t\tmodel Model\n"
-            de.write_text(de_header, encoding="utf-8")
+            de.write_text(de_header, encoding="utf-8", newline="")
             with patch.object(gv.tmdl, "parse", wraps=tmdl.parse) as parse_missing:
                 run([row(0, "First"), row(1, "New object", culture="de-DE"),
                      row(0, "Description", prop="description"), row(0, "Last"),
@@ -112,9 +112,9 @@ def check_translation_import_parse_count(check):
                 check(fr.read_bytes() == (measure + f"\t\t\t\t\tcaption: {expected}\n").encode("utf-8"),
                       f"A-gov-2 exact bytes for duplicate rows {duplicates!r} over {caption!r}")
 
-            de.write_text("model Model\n", encoding="utf-8")
+            de.write_text("model Model\n", encoding="utf-8", newline="")
             broken_fr = header + body + "\t\t\t\tannotation Broken = ```\n"
-            fr.write_text(broken_fr, encoding="utf-8")
+            fr.write_text(broken_fr, encoding="utf-8", newline="")
             earlier = row(0, "Earlier refusal")
             later = row(1, "Later refusal", culture="de-DE")
             for rows, expected in (
