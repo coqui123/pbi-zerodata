@@ -2751,5 +2751,45 @@ class T310T2112WitnessTests(unittest.TestCase):
         )
 
 
+
+class T216WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_governance_atomic.py": {
+                "test_governance_rollback_fault_matrix": (
+                    'governance.culture_add',
+                    'governance.culture_remove',
+                    'governance.perspective_add',
+                    'governance.culture_edits_move',
+                    'os.replace',
+                    'pbz-tmp',
+                ),
+            },
+            "test_policy_atomic.py": {
+                "test_replace_failure_leaves_first_policy_absent": (
+                    'policy.save',
+                    'os.replace',
+                    'pbz-tmp',
+                ),
+                "test_zero_progress_preserves_existing_policy": (
+                    'policy.save',
+                    'os.write',
+                    'pbz-tmp',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
 if __name__ == "__main__":
     unittest.main()
