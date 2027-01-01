@@ -382,6 +382,90 @@ class TransactionTests(unittest.TestCase):
     def assert_state_equal(self, before, after):
         self.assertEqual(before, after)
 
+    def _apply_recovery_targets(self):
+        rel = self.paths[0]
+        project_file = self.root / rel
+        base_file = Path(mirror.base_dir(self.ws, self.project)) / rel
+        private_rel = os.path.relpath(base_file, self.ws.private).replace('\\', '/')
+        new = b'{"new":true}'
+        after = common.sha(new)
+        directory, _ = mirror._begin_transaction(
+            self.ws, self.project, 'synthetic-recovery',
+            [('workspace', rel, after), ('private', private_rel, after)])
+        project_file.write_bytes(new)
+        base_file.write_bytes(new)
+        return Path(directory), project_file, base_file, new
+
+    def test_recovery_interrupted_by_install_failure_retries(self):
+        before = self.state_snapshot()
+        directory, project_file, base_file, new = self._apply_recovery_targets()
+        real_install = mirror._install_before_image
+        injected = False
+
+        def fail_once(target, content):
+            nonlocal injected
+            if not injected:
+                injected = True
+                raise OSError('synthetic install fault')
+            return real_install(target, content)
+
+        with patch.object(mirror, '_install_before_image', side_effect=fail_once):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertTrue(injected)
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertEqual(project_file.read_bytes(), new)
+        self.assertEqual(base_file.read_bytes(), new)
+        self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
+
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'NOTHING_TO_RECOVER')
+
+
+    def test_recovery_install_race_preserves_external_and_quarantine(self):
+        before = self.state_snapshot()
+        _, _, _, new = self._apply_recovery_targets()
+        external = b'{"external":true}'
+        raced_targets = []
+
+        def race(target, content):
+            path = Path(target)
+            raced_targets.append(path)
+            path.write_bytes(external)
+            raise OSError('synthetic install race')
+
+        with patch.object(mirror, '_install_before_image', side_effect=race):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(len(raced_targets), 1)
+        target = raced_targets[0]
+        self.assertEqual(target.read_bytes(), external)
+        self.assertTrue(list(target.parent.glob(target.name + '.pbz-restore-*')))
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        target.write_bytes(new)
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
+        self.assertEqual(self.state_snapshot(), before)
+
+    def test_restore_quarantine_never_overwrites(self):
+        quarantine = self.root / 'quarantine'
+        target = self.root / 'target'
+        quarantine.write_bytes(b'quarantined')
+        target.write_bytes(b'external')
+
+        self.assertIs(mirror._restore_quarantine(quarantine, target), False)
+        self.assertEqual(quarantine.read_bytes(), b'quarantined')
+        self.assertEqual(target.read_bytes(), b'external')
+
+        target.unlink()
+        self.assertIs(mirror._restore_quarantine(quarantine, target), True)
+        self.assertEqual(target.read_bytes(), b'quarantined')
+        self.assertFalse(quarantine.exists())
+
     def test_partial_commit_rolls_back_without_losing_mirror_edits(self):
         before = self.state_snapshot()
         original = mirror.write_text

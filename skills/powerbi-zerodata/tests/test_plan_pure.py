@@ -866,6 +866,33 @@ class MirrorTransactionTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(created))
 
 
+    def _transaction_fixture(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pbztxn-")
+        self.addCleanup(tmp.cleanup)
+        ws = common.Workspace(tmp.name)
+        ws.private = os.path.join(tmp.name, "private")
+        project = common.Project(ws, "Txn")
+        root = project.mirror_model
+        os.makedirs(root)
+        return ws, project, root
+
+
+
+    def test_created_subdirectory_removed_on_rollback(self):
+        ws, project, root = self._transaction_fixture()
+        subdir = os.path.join(root, "newdir")
+        path = os.path.join(subdir, "file.txt")
+
+        def fn():
+            common.commit_bytes([("write_bytes", path, b"new")], root=root)
+            raise RuntimeError("edit failed")
+
+        with self.assertRaisesRegex(RuntimeError, "edit failed"):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertFalse(os.path.lexists(path))
+        self.assertFalse(os.path.lexists(subdir))
+
+
 class PaVisualsTypeTests(unittest.TestCase):
     def _mirror_project(self, cases):
         tmp = tempfile.TemporaryDirectory()

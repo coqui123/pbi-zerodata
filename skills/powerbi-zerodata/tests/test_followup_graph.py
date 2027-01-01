@@ -4,6 +4,7 @@ Run: python tests/test_followup_graph.py
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -14,8 +15,8 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz.common import Workspace  # noqa: E402
-from pbz import cli, evidence, governance, images, mcp, mirror_txn, perf, policy, ruleset, tmdl, usage, validate, watch  # noqa: E402
+from pbz.common import PbzError, Project, Workspace, commit_bytes, sha  # noqa: E402
+from pbz import cli, evidence, governance, images, mcp, mirror, mirror_txn, perf, policy, ruleset, tmdl, usage, validate, watch  # noqa: E402
 
 SENTINEL = "424242"
 
@@ -470,6 +471,117 @@ class MirrorTransactionTests(unittest.TestCase):
         self.assertEqual(mirror_txn.transaction(root, fn, ws=ws, project=project), 7)
         with open(kept, "rb") as handle:
             self.assertEqual(handle.read(), b"changed\n")
+
+
+    def _transaction_fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ws = Workspace(tmp.name)
+        ws.private = os.path.join(tmp.name, "private")
+        project = Project(ws, "Txn")
+        root = project.mirror_model
+        os.makedirs(root)
+        return ws, project, root
+
+
+    def test_created_directory_tree_removed_on_rollback(self):
+        ws, project, root = self._transaction_fixture()
+        newdir = os.path.join(root, "newdir")
+        created = os.path.join(newdir, "sub", "file.txt")
+        boom = _Cut("stop")
+
+        def fn():
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            raise boom
+
+        with self.assertRaises(_Cut) as caught:
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertIs(caught.exception, boom)
+        self.assertFalse(os.path.lexists(created))
+        self.assertFalse(os.path.lexists(newdir))
+
+    def test_created_sibling_subtrees_removed_on_rollback(self):
+        ws, project, root = self._transaction_fixture()
+        parent = os.path.join(root, "a")
+
+        def fn():
+            commit_bytes([
+                ("write_bytes", os.path.join(parent, "b", "first.txt"), b"first"),
+                ("write_bytes", os.path.join(parent, "c", "second.txt"), b"second"),
+            ], root=root)
+            raise _Cut("stop")
+
+        with self.assertRaises(_Cut):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertFalse(os.path.lexists(parent))
+
+
+
+    def test_directory_cleanup_failure_retains_journal_and_retries(self):
+        ws, project, root = self._transaction_fixture()
+        newdir = os.path.join(root, "newdir")
+        created = os.path.join(newdir, "file.txt")
+        real_rmdir = os.rmdir
+        injected = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal injected
+            if os.fsdecode(path).endswith("newdir") and not injected:
+                injected = True
+                raise PermissionError("synthetic cleanup fault")
+            return real_rmdir(path, *args, **kwargs)
+
+        def fn():
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            raise _Cut("stop")
+
+        with patch("os.rmdir", fail_once):
+            with self.assertRaises(PbzError) as caught:
+                mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertTrue(injected)
+        self.assertTrue(mirror.pending_recovery(ws, project))
+        self.assertTrue(os.path.isdir(newdir))
+        self.assertEqual(mirror.recover(ws, project)["result"], "RECOVERED")
+        self.assertFalse(os.path.lexists(newdir))
+
+    def _restore_fixture(self, current, recovery=None):
+        ws, project, root = self._transaction_fixture()
+        path = os.path.join(root, "restore-target.txt")
+        with open(path, "wb") as handle:
+            handle.write(current)
+        rel = os.path.relpath(path, ws.mirror).replace(os.sep, "/")
+        after = sha(b"after")
+        entry = {"scope": "mirror", "path": rel, "before": sha(b"prior"),
+                 "data": base64.b64encode(b"prior").decode("ascii"),
+                 "after": after, "applied": after}
+        if recovery is not None:
+            entry["recovery"] = recovery
+        journal = {"version": 1, "kind": "mirror_edit", "state": "APPLYING", "entries": [entry]}
+        directory = os.path.join(ws.private, "synthetic-transaction")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "journal.json"), "w", encoding="utf-8") as handle:
+            json.dump(journal, handle)
+        return mirror_txn.restore(ws, project, directory, journal), rel
+
+    def test_restore_reports_failure_stages_without_paths(self):
+        result, rel = self._restore_fixture(b"third-party")
+        self.assertEqual(result["result"], "RECOVERY_REQUIRED")
+        failures = result["failures"]
+        self.assertIsInstance(failures, list)
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], dict)
+        self.assertEqual(failures[0]["entry"], 0)
+        self.assertIsInstance(failures[0]["stage"], str)
+        self.assertNotIn(rel, repr(result))
+
+    def test_restore_marker_stage_vocabulary_is_closed(self):
+        result, _ = self._restore_fixture(
+            b"third-party", {"state": "failed", "stage": "SECRET-STAGE-TEXT"})
+        self.assertEqual(result["result"], "RECOVERY_REQUIRED")
+        self.assertNotIn("SECRET-STAGE-TEXT", repr(result))
+        self.assertEqual(result["failures"][0]["stage"], "unresolved")
+
 
 
 class WatchCountTests(unittest.TestCase):
