@@ -71,7 +71,7 @@ def allocation_pull(root, private, name, barrier=None, kill=False):
         os._exit(77)
 
     def crash_while_locked(*args):
-        os._exit(78)
+        os._exit(78 if locked else 79)
 
     with patch.object(tokens, "WorkspaceLock", ObservedLock, create=True), \
             patch.object(tokens.TokenMap, "__init__", slow_load):
@@ -95,6 +95,22 @@ def lock_worker(private, ready, completed, output, hold):
         else:
             output.put("acquired-after-holder")
             completed.set()
+
+
+def _synthetic_token_protection():
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    if os.name != "nt":
+        # Spawned workers use real persistence and locks with synthetic data.
+        stack.enter_context(patch.object(tokens.dpapi, "protect", side_effect=lambda data: data))
+        stack.enter_context(patch.object(tokens.dpapi, "unprotect", side_effect=lambda data: data))
+    return stack
+
+
+def _synthetic_allocation_pull(root, private, name):
+    with _synthetic_token_protection():
+        allocation_pull(root, private, name)
 
 
 class StateAtomicTests(unittest.TestCase):
@@ -429,6 +445,34 @@ class StateAtomicTests(unittest.TestCase):
             text = Path(os.path.join(ws.mirror, *rel.split("/"))).read_text(encoding="utf-8")
             self.assertEqual(mirror._detokenize(rel, text, tm)[0].encode(),
                              Path(mirror._real_path(ws, rel)).read_bytes())
+
+    def test_allocation_recovers_after_crash_while_locked(self):
+        root, private = self._allocation_projects()
+        ctx = multiprocessing.get_context("spawn")
+        crashed = self._start_process(ctx.Process(
+            target=allocation_pull, args=(root, private, "A", None, "locked"),
+        ))
+        self._join_process(crashed, 78)
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
+            ws = Workspace(root)
+            self.assertFalse(Path(ws.mirror, "A.SemanticModel").exists())
+            with patch.object(mirror.desktop, "find_instance", return_value=None):
+                recovered = mirror.recover(ws, ws.project("A"))
+            self.assertEqual(recovered["result"], "RECOVERED")
+            for name in ("B", "A"):
+                child = self._start_process(ctx.Process(
+                    target=_synthetic_allocation_pull, args=(root, private, name),
+                ))
+                self._join_process(child)
+            with _synthetic_token_protection():
+                tm = tokens.TokenMap(ws.private)
+            for name in ("A", "B"):
+                rel = f"{name}.SemanticModel/definition/tables/T.tmdl"
+                text = Path(ws.mirror, rel).read_text(encoding="utf-8")
+                self.assertTrue(tokens.TOKEN_RE.search(text))
+                detokenized, unknown = mirror._detokenize(rel, text, tm)
+                self.assertFalse(unknown)
+                self.assertEqual(detokenized.encode(), Path(mirror._real_path(ws, rel)).read_bytes())
 
     def test_governance_allocator_lock_wraps_load_allocate_save(self):
         active = []
