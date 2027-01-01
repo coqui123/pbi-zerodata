@@ -419,6 +419,10 @@ class T3411WitnessTests(unittest.TestCase):
         self.assertIn("ReadHitFields", trace)
         self.assertIn("FilterCollected", trace)
         self.assertIn("T34-11", program)
+        project = (SKILL / "engine" / "boundary-tests" / "PbzDepsBoundaryTests.csproj").read_text(encoding="utf-8")
+        self.assertIn('Include="../Trace.cs"', project)
+        self.assertIn("EngineTrace.ReadHitFields(", program)
+        self.assertIn("EngineTrace.FilterCollected(", program)
 
 if __name__ == "__main__":
     unittest.main()
