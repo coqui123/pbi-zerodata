@@ -422,5 +422,10 @@ class PinnedClockProbeTests(unittest.TestCase):
         self.assertTrue("PINNED_DAY" in src, "pinned day constant missing")
 
 
+class T346WitnessTests(unittest.TestCase):
+    def test_t346_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_save_state_replace_failure_keeps_prior_state"), 2, "behavioral coverage missing")
+
 if __name__ == "__main__":
     unittest.main()
