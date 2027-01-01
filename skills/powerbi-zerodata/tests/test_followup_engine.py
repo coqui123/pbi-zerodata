@@ -412,5 +412,13 @@ class CalendarPrivateRootProbeTests(unittest.TestCase):
                 case.doCleanups()
 
 
+class T3411WitnessTests(unittest.TestCase):
+    def test_t3411_witness(self):
+        trace = (SKILL / "engine" / "Trace.cs").read_text(encoding="utf-8")
+        program = (SKILL / "engine" / "boundary-tests" / "Program.cs").read_text(encoding="utf-8")
+        self.assertIn("ReadHitFields", trace)
+        self.assertIn("FilterCollected", trace)
+        self.assertIn("T34-11", program)
+
 if __name__ == "__main__":
     unittest.main()
