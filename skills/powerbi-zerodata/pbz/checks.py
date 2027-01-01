@@ -960,14 +960,24 @@ def harden_index(ws, pol: dict) -> tuple[int, dict[str, bytes | None]]:
             continue
         vals = [v for v in cats.pop(lab) if v not in (None, "")]
         info = idx.setdefault("columns", {}).setdefault(lab, {})
-        # Existing whole-value hashes without metadata must keep their legacy unbounded scan.
-        if "max_words" in info or not info.get("hmacs"):
+        # Existing whole-value hashes without bound metadata keep their legacy unbounded scan.
+        # The count binds max_words to the hash set it covers, so hashes added by older
+        # code after a rollback invalidate the bound instead of silently capping.
+        bound = ("max_words" in info
+                 and info.get("max_words_hmac_count") == len(info.get("hmacs", [])))
+        if bound or not info.get("hmacs"):
             # Bound both token streams, including decomposed spellings that hash to the same value.
             forms = (form for v in vals for form in (str(v), unicodedata.normalize("NFD", dpapi.normalize(v))))
             max_words = max((len(WORD_RE.findall(form)) + len(INDEX_WORD.findall(form))
                              for form in forms), default=0)
-            info["max_words"] = max(info.get("max_words", 0), max_words, int(bool(info.get("word_hmacs"))))
+            info["max_words"] = max(info.get("max_words", 0) if bound else 0,
+                                    max_words, int(bool(info.get("word_hmacs"))))
+        else:
+            info.pop("max_words", None)
+            info.pop("max_words_hmac_count", None)
         info["hmacs"] = sorted(set(info.get("hmacs", [])) | {dpapi.hmac_hex(key, v) for v in vals})
+        if "max_words" in info:
+            info["max_words_hmac_count"] = len(info["hmacs"])
         if is_pii_column(col):
             words = set(info.get("word_hmacs", []))
             for v in vals:

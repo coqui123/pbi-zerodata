@@ -242,8 +242,9 @@ class Classifier:
                         if (not isinstance(info, dict)
                                 or any(not isinstance(info[field], str) for field in ("type", "class") if field in info)):
                             raise ValueError()
-                        if "max_words" in info and (type(info["max_words"]) is not int or info["max_words"] < 0):
-                            raise ValueError()
+                        for field in ("max_words", "max_words_hmac_count"):
+                            if field in info and (type(info[field]) is not int or info[field] < 0):
+                                raise ValueError()
                         for field in ("hmacs", "word_hmacs"):
                             digests = info.get(field, [])
                             if not isinstance(digests, list) or not all(isinstance(digest, str) for digest in digests):
@@ -282,7 +283,8 @@ class Classifier:
                 if not kind or self.column_class(table, cname) != "sensitive":
                     continue
                 self.col_kind[col] = kind
-                if "max_words" in info:
+                if ("max_words" in info
+                        and info.get("max_words_hmac_count") == len(info.get("hmacs", []) or [])):
                     word_limits.append(info["max_words"])
                 for h in info.get("hmacs", []) or []:
                     self.hmac_to_col.setdefault(h, col)

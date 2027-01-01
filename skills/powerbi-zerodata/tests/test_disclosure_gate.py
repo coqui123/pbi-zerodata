@@ -3958,6 +3958,11 @@ class T303ATokens5ProductionTests(unittest.TestCase):
         moved, cols = self._harden({"T[Title]": {"hmacs": ["abc"]}}, {"T[Title]": ["Alpha Beta"]})
         self.assertNotIn("max_words", cols["T[Title]"],
                          "legacy hashes without metadata keep the unbounded scan")
+        moved, cols = self._harden(
+            {"T[Title]": {"hmacs": ["abc", "def"], "max_words": 2, "max_words_hmac_count": 1}},
+            {"T[Title]": ["Alpha Beta"]})
+        self.assertNotIn("max_words", cols["T[Title]"],
+                         "stale bound from older code must be dropped, not extended")
 
     def _classifier(self, columns):
         stored = {"index.json": json.dumps({"columns": columns}),
@@ -3969,9 +3974,14 @@ class T303ATokens5ProductionTests(unittest.TestCase):
                               stored=stored)
 
     def test_loader_all_or_nothing_and_validation(self):
-        info = {"type": "string", "class": "high", "hmacs": ["abc"], "max_words": 4}
+        info = {"type": "string", "class": "high", "hmacs": ["abc"], "max_words": 4,
+                "max_words_hmac_count": 1}
         c = self._classifier({"T[Title]": info})
         self.assertEqual(c.max_index_words, 4)
+        stale = {**info, "hmacs": ["abc", "def"]}
+        c = self._classifier({"T[Title]": stale})
+        self.assertIsNone(c.max_index_words,
+                          "hashes added without updating max_words must disable the cap")
         legacy = {"type": "string", "class": "high", "hmacs": ["def"]}
         c = self._classifier({"T[Title]": info, "T[Name]": legacy})
         self.assertIsNone(c.max_index_words)

@@ -1036,7 +1036,7 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
         if isinstance(records, dict):
             records = [records]
         if not isinstance(records, list) or not all(
-                isinstance(r, dict) and type(r.get("ProcessId")) is int and r["ProcessId"] > 0
+                isinstance(r, dict) and type(r.get("ProcessId")) is int and 0 < r["ProcessId"] <= 0xFFFFFFFF
                 for r in records):
             break
         if not any(r["ProcessId"] in matched_ids for r in records):
