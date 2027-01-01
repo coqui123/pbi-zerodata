@@ -217,6 +217,23 @@ def check_filter_document_reads(check):
                 check(False, "A-filters-3 invalid intervening report accepted")
             check(report.read_text(encoding="utf-8-sig") == intervening_text,
                   "A-filters-3 invalid intervening report was overwritten")
+
+        sibling_edit = '{"marker":"intervening edit","filterConfig":{"filters":[{"name":"new_filter"}]}}'
+
+        def build_after_sibling_edit(*args, **kwargs):
+            sibling.write_text(sibling_edit, encoding="utf-8")
+            return build_filter(*args, **kwargs)
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_sibling_edit), \
+                patch.object(filters, "_id", side_effect=["new_filter", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision added during build")
+        check(sibling.read_bytes() == sibling_edit.encode("utf-8"), "A-filters-3 preserves intervening sibling bytes")
+        check(json.loads(report.read_text(encoding="utf-8-sig")) ==
+              {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
+              "A-filters-3 writes only the replacement name to avoid a duplicate")
+
         report.write_bytes(golden)
         sibling.write_text("{", encoding="utf-8")
         try:
