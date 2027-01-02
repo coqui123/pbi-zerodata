@@ -34,6 +34,7 @@ REQUIRED_IDS = (
     'test_mcp.InstallerTransactionTests.test_absent_noop_holder_removes_parents_before_waiter_retries',
     'test_mcp.InstallerTransactionTests.test_absent_noop_lock_unlinks_before_unlocking',
     'test_mcp.InstallerTransactionTests.test_absent_noop_lock_waiter_retries_replaced_inode',
+    'test_improvement_core.TransactionTests.test_recovery_install_replacement_before_fstat_is_unowned',
     'test_mirror_recovery_honesty.MirrorEditJournalTests.test_recovery_guard_excludes_concurrent_recovery',
     'test_mirror_recovery_honesty.RecoveryHonestyTests.test_open_editor_save_during_successful_quarantine_return_is_preserved',
     'test_pbz_state_atomic.StateAtomicTests.test_allocator_path_swapped_during_acquisition_refused',
