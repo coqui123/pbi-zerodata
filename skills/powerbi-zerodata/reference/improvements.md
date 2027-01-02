@@ -59,7 +59,8 @@ execute commands or transmit content elsewhere.
    Persistent dirty-state false positives still require a human save/close. Smoke/query checks
    remain separate from native visual acceptance.
 5. **Freshness and counting.** `pbz freshness capture --max-age-hours 24` privately evaluates
-   partition refresh times and returns only verdicts and coverage. Publication provenance remains
+   partition refresh times and returns verdicts and coverage, plus aggregate partition counts
+   when partition metadata is available. Publication provenance remains
    `UNKNOWN` when unavailable. `pbz freshness compare contracts.json` checks counting grain, metric
    identity, status scope, work type, date basis, definition fingerprint and publication/refresh
    cutoffs. Matching contracts establish comparison eligibility, not equal totals.

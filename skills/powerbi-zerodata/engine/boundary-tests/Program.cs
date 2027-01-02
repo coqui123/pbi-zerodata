@@ -842,6 +842,110 @@ long Allocated(Action run)
     Check("T34-11 valid hit kept", filtered.Contains(validQuery));
 }
 
+// PKG-T4-04 E11-5: the red boundary build requires the new trace completeness API.
+{
+    var query = new EngineTrace.Hit { Class = "QueryEnd", Duration = 42, Text = "EVALUATE {1}" };
+    bool Admit(EngineTrace trace, EngineTrace.Hit hit) => trace.Admit(hit, trace.CaptureToken());
+
+    using var count = new EngineTrace(maxHits: 1, maxRetainedChars: 100);
+    count.Arm();
+    int token = count.CaptureToken();
+    Check("E11-5 exact hit count fits", Admit(count, query) && !count.CaptureIncomplete);
+    var (complete, incomplete) = count.CollectComplete(0, h => h.Class == "QueryEnd");
+    Check("E11-5 complete consumer sees QueryEnd", complete.SequenceEqual(new[] { query }) && !incomplete);
+    Check("E11-5 stale token after CollectComplete leaves capture complete",
+        !count.Admit(query, token) && !count.CaptureIncomplete && !count.OperationIncomplete);
+
+    count.Arm();
+    Check("E11-5 first hit admitted", Admit(count, query));
+    var extra = new EngineTrace.Hit { Class = "QueryEnd", Duration = 1 };
+    Check("E11-5 one hit over is rejected", !Admit(count, extra) && count.CaptureIncomplete);
+    Check("E11-5 Collect retains the original hit and incomplete state",
+        count.Collect(0, null).SequenceEqual(new[] { query }) && count.CaptureIncomplete);
+    count.Arm();
+    Check("E11-5 Arm resets capture completeness", !count.CaptureIncomplete);
+
+    token = count.CaptureToken();
+    Check("E11-5 Collect after Arm is empty and complete",
+        count.Collect(0, null).Count == 0 && !count.CaptureIncomplete);
+    Check("E11-5 stale token after Collect leaves capture complete",
+        !count.Admit(query, token) && !count.CaptureIncomplete);
+
+    var six = new EngineTrace.Hit { Class = "A", Subclass = "B", ObjectName = "C", Session = "D", Text = "EF" };
+    using var chars = new EngineTrace(maxHits: 5, maxRetainedChars: 6);
+    chars.Arm();
+    Check("E11-5 exact character budget fits", Admit(chars, six) && !chars.CaptureIncomplete);
+    Check("E11-5 one character over is rejected",
+        !Admit(chars, new EngineTrace.Hit { Class = "G" }) && chars.CaptureIncomplete);
+    Check("E11-5 character rejection keeps prior hits",
+        chars.Collect(0, null).SequenceEqual(new[] { six }) && chars.CaptureIncomplete);
+
+    EngineTrace.Hit Read(string kind, int length, string objectName = "", string session = "") =>
+        EngineTrace.ReadHitFields(() => kind, () => "", () => 42L,
+            () => objectName, () => session, () => new string('x', length))!;
+
+    foreach (var (kind, limit) in new[] { ("QueryEnd", 128_000), ("DAXQueryPlan", 1_000_000) })
+    {
+        using var text = new EngineTrace(maxHits: 1, maxRetainedChars: limit + kind.Length);
+        foreach (var clipped in new[] { false, true })
+        {
+            text.Arm();
+            var hit = Read(kind, limit + (clipped ? 1 : 0));
+            Check($"E11-5 {kind} at {limit} plus clipped={clipped}",
+                hit.Text.Length == limit && hit.Clipped == clipped && Admit(text, hit)
+                && text.Collect(0, null).SequenceEqual(new[] { hit }) && text.CaptureIncomplete == clipped);
+        }
+    }
+
+    string huge = new('x', 10_000);
+    var longFields = Read("QueryEnd", 0, huge, huge);
+    int fieldCost = "QueryEnd".Length + 2 * 4096;
+    Check("E11-5 ObjectName and Session are clipped",
+        longFields.ObjectName.Length == 4096 && longFields.Session.Length == 4096 && longFields.Clipped);
+    using var fields = new EngineTrace(maxHits: 2, maxRetainedChars: fieldCost);
+    fields.Arm();
+    Check("E11-5 clipped fields are admitted at exact retained size",
+        Admit(fields, longFields) && fields.CaptureIncomplete);
+    Check("E11-5 clipped fields count toward retained character budget",
+        !Admit(fields, new EngineTrace.Hit { Class = "A" })
+        && fields.Collect(0, null).SequenceEqual(new[] { longFields }));
+
+    foreach (var (first, second) in new[] { (true, false), (false, true), (false, false) })
+    {
+        using var operation = new EngineTrace(maxHits: 1, maxRetainedChars: 100);
+        foreach (var overflow in new[] { first, second })
+        {
+            operation.Arm();
+            Check("E11-5 run budget resets and admits a usable QueryEnd", Admit(operation, query));
+            if (overflow)
+                Check("E11-5 overflowing run rejects second hit", !Admit(operation, extra));
+            var (hits, captureIncomplete) = operation.CollectComplete(0, h => h.Class == "QueryEnd");
+            Check($"E11-5 consumer result with overflow={overflow}",
+                captureIncomplete == overflow && operation.CaptureIncomplete == overflow
+                && (overflow ? hits.Count == 0 : hits.SequenceEqual(new[] { query })));
+        }
+        Check($"E11-5 operation latch after ({first}, {second})", operation.OperationIncomplete == (first || second));
+        operation.ResetOperationLatch();
+        Check("E11-5 reset clears operation latch", !operation.OperationIncomplete);
+    }
+
+    using var refresh = new EngineTrace(maxHits: 1, maxRetainedChars: 100);
+    refresh.Arm();
+    var progress = new EngineTrace.Hit { Class = "ProgressReportEnd", Duration = 42, ObjectName = "Sample" };
+    Check("E11-5 refresh admits usable progress before overflow", Admit(refresh, progress));
+    Check("E11-5 refresh rejects overflow", !Admit(refresh, extra));
+    var (refreshHits, refreshIncomplete) = refresh.CollectComplete(0, null);
+    Check("E11-5 incomplete refresh discards progress hits", refreshIncomplete && refreshHits.Count == 0);
+
+    using var normal = new EngineTrace();
+    normal.Arm();
+    Check("E11-5 default budget admits a million-character plan", Admit(normal, Read("DAXQueryPlan", 1_000_000)));
+    for (int i = 0; i < 100; i++)
+        Check($"E11-5 default budget admits small hit {i}", Admit(normal, query));
+    var (normalHits, normalIncomplete) = normal.CollectComplete(0, null);
+    Check("E11-5 default budget capture stays complete", normalHits.Count == 101 && !normalIncomplete);
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 

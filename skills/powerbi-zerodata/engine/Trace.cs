@@ -77,8 +77,16 @@ public sealed class EngineTrace : IDisposable
         public string ObjectName = "";
         public string Session = "";
         public string Text = "";
+        public bool Clipped;
     }
 
+    internal const int MaxHits = 10_000;
+    internal const int MaxRetainedChars = 4_000_000;
+    const int MaxFieldChars = 4096;
+
+    readonly int _maxHits;
+    readonly int _maxRetainedChars;
+    int _retainedChars;
     readonly object _gate = new();
     readonly List<Hit> _hits = new();
     object? _server;
@@ -91,6 +99,21 @@ public sealed class EngineTrace : IDisposable
 
     /// <summary>Whether the trace is currently started.</summary>
     public bool Started { get; private set; }
+    internal bool CaptureIncomplete { get; private set; }
+    internal bool OperationIncomplete { get; private set; }
+
+    public EngineTrace() : this(MaxHits, MaxRetainedChars) { }
+
+    internal EngineTrace(int maxHits, int maxRetainedChars)
+    {
+        _maxHits = maxHits;
+        _maxRetainedChars = maxRetainedChars;
+    }
+
+    internal void ResetOperationLatch()
+    {
+        lock (_gate) OperationIncomplete = false;
+    }
 
 #if !BOUNDARY_TESTS
     /// <summary>Starts a trace, or returns null when setup fails. The caller still completes the verb.</summary>
@@ -122,6 +145,8 @@ public sealed class EngineTrace : IDisposable
         {
             if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
             _hits.Clear();
+            _retainedChars = 0;
+            CaptureIncomplete = false;
             _generation++;
             _accept = true;
         }
@@ -132,7 +157,13 @@ public sealed class EngineTrace : IDisposable
     /// <paramref name="waitMs"/> for it to match, then a short beat for events that arrive with QueryEnd.
     /// The predicate must be stable for each admitted hit during collection.
     /// </summary>
-    public List<Hit> Collect(int waitMs, Func<Hit, bool>? ready)
+    public List<Hit> Collect(int waitMs, Func<Hit, bool>? ready) =>
+        CollectCore(waitMs, ready, requireComplete: false).hits;
+
+    internal (List<Hit> hits, bool incomplete) CollectComplete(int waitMs, Func<Hit, bool>? ready) =>
+        CollectCore(waitMs, ready, requireComplete: true);
+
+    (List<Hit> hits, bool incomplete) CollectCore(int waitMs, Func<Hit, bool>? ready, bool requireComplete)
     {
         lock (_gate)
             if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
@@ -159,9 +190,12 @@ public sealed class EngineTrace : IDisposable
             if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
             _accept = false;
             _generation++;
-            var copy = FilterCollected(_hits);
+            bool incomplete = CaptureIncomplete;
+            OperationIncomplete |= incomplete;
+            var copy = requireComplete && incomplete ? new List<Hit>() : FilterCollected(_hits);
             _hits.Clear();
-            return copy;
+            _retainedChars = 0;
+            return (copy, incomplete);
         }
     }
 
@@ -190,6 +224,7 @@ public sealed class EngineTrace : IDisposable
             _disposed = true;
             _generation++;
             _hits.Clear();
+            _retainedChars = 0;
             Started = false;
             trace = _trace;
             server = _server;
@@ -330,17 +365,26 @@ public sealed class EngineTrace : IDisposable
     }
 #endif
 
-    int CaptureToken()
+    internal int CaptureToken()
     {
         lock (_gate) return _accept ? _generation : -1;
     }
 
-    bool Admit(Hit hit, int token)
+    internal bool Admit(Hit hit, int token)
     {
         lock (_gate)
         {
             if (!_accept || token != _generation) return false;
+            long chars = (long)hit.Class.Length + hit.Subclass.Length + hit.ObjectName.Length
+                + hit.Session.Length + hit.Text.Length;
+            if (_hits.Count >= _maxHits || chars > _maxRetainedChars - _retainedChars)
+            {
+                CaptureIncomplete = true;
+                return false;
+            }
             _hits.Add(hit);
+            _retainedChars += (int)chars;
+            CaptureIncomplete |= hit.Clipped;
             return true;
         }
     }
@@ -389,24 +433,28 @@ public sealed class EngineTrace : IDisposable
         try { session = readSessionId() ?? ""; }
         catch { }
 
+        bool clipped = false;
         string text = "";
-        try { text = Clip(readTextData() ?? "", cls); }
+        int textLimit = cls == "DAXQueryPlan" ? 1_000_000 : 128_000;
+        try { text = Clip(readTextData() ?? "", textLimit, ref clipped); }
         catch { }
 
         return new Hit
         {
-            Class = cls,
-            Subclass = subclass,
+            Class = Clip(cls, MaxFieldChars, ref clipped),
+            Subclass = Clip(subclass, MaxFieldChars, ref clipped),
             Duration = duration,
-            ObjectName = objectName,
-            Session = session,
+            ObjectName = Clip(objectName, MaxFieldChars, ref clipped),
+            Session = Clip(session, MaxFieldChars, ref clipped),
             Text = text,
+            Clipped = clipped,
         };
     }
 
-    static string Clip(string text, string cls)
+    static string Clip(string text, int max, ref bool clipped)
     {
-        int max = cls == "DAXQueryPlan" ? 1_000_000 : 128_000;
-        return text.Length <= max ? text : text.Substring(0, max);
+        if (text.Length <= max) return text;
+        clipped = true;
+        return text.Substring(0, max);
     }
 }

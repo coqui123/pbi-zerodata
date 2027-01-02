@@ -189,6 +189,8 @@ trace is actually captured, PASS may also include
 `LT_100MS`, `100_500MS`, `500MS_2S`, `2_10S` or `GT_10S`. Names are known table, partition or
 database names. Raw durations stay in the process. If the trace cannot start, `objects` is
 omitted and the response stays the old shape. A trace failure does not fail the refresh.
+If a hit is clipped or the capture exceeds its retention budget, refresh discards the capture
+and reports `"trace": "INCOMPLETE"` alongside `"status": "PASS"`, with no `objects` field.
 
 ### `compiles`
 Request `{"private_dir", "port", "items": [{"id": "m1", "table": "T", "expression": "<DAX scalar>"}]}`

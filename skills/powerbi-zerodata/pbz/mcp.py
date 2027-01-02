@@ -634,7 +634,7 @@ TOOLS = [
          opts={"page": ("--page", S, "value")}, timeout=1800),
     Tool("perf", "Performance bands for a DAX query (duration band, shares, compare verdict). No durations.", ["perf"],
          opts={"dax": ("--dax", D(S, "DAX query"), "value"),
-               "runs": ("--runs", D(I, "1 to 20"), "value"),
+               "runs": ("--runs", D({**I, "minimum": 1, "maximum": 20}, "1 to 20"), "value"),
                "baseline": ("--baseline", S, "value"),
                "action": ("--action", E("save", "compare"), "value")},
          need=["dax"], read_only=False, timeout=1800),
@@ -747,6 +747,19 @@ class ToolError(Exception):
     pass
 
 
+def _finite_values(value) -> bool:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return False
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return True
+
+
 def _type_ok(value, sch: dict) -> bool:
     t = sch.get("type")
     if t == "string":
@@ -763,7 +776,10 @@ def _type_ok(value, sch: dict) -> bool:
         ok = isinstance(value, dict)
     else:
         ok = False
-    return ok and ("enum" not in sch or value in sch["enum"])
+    return (ok and _finite_values(value)
+            and ("enum" not in sch or value in sch["enum"])
+            and ("minimum" not in sch or value >= sch["minimum"])
+            and ("maximum" not in sch or value <= sch["maximum"]))
 
 
 def _no_dash(value: str, what: str) -> str:
@@ -785,6 +801,14 @@ def build_argv(tool: Tool, args: dict, workspace: str | None, project: str | Non
     for k, v in args.items():
         if not _type_ok(v, props[k]):
             raise ToolError(f"argument {k} has the wrong type or value")
+    if "since" in props and args.get("fail_on") == "new" and not args.get("since"):
+        raise ToolError("argument since is required when fail_on is new")
+    missing = None
+    for arg, _, _ in tool.pos:
+        if arg not in args:
+            missing = missing or arg
+        elif missing is not None:
+            raise ToolError(f"argument {missing} is required when {arg} is provided")
     # No operator switch exists, so a tool argument cannot replace the server workspace.
     ws = workspace or os.getcwd()
     if not os.path.isdir(ws):

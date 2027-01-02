@@ -132,6 +132,10 @@ and `--out` are not MCP arguments, so the real dashboard is never archived throu
 bytes outside the value preserved); publishing still requires `push`.
 Listing stored cross-filter modes is `pbz interaction <page> --show` on the CLI, not an MCP argument.
 
+For `perf`, `runs` must be an integer from 1 to 20. For `validate`, `bpa`, and `audit`,
+setting `fail_on` to `new` requires a non-empty `since`. Positional arguments must be provided
+in order without gaps.
+
 Each call runs `python -I pbz/cli.py --workspace <ws> <verb> ...` in a child process. `<ws>` is
 the server workspace above, not a workspace field from the tool call. The call returns the
 verb's JSON as one text block; `isError` is true when the verb exits non-zero (pbz errors keep their
