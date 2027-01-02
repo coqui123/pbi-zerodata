@@ -4,18 +4,20 @@ Run: python tests/test_a11y_atomic.py
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import a11y, common  # noqa: E402
+from pbz import a11y, cli, common, mcp  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
@@ -43,6 +45,70 @@ def _write(path: str, text: str) -> None:
         f.write(text)
 
 
+def assert_recovery_failure(test, ws, targets, invoke, command, argv, args, transport):
+    secret = "synthetic recovery exception"
+    original = {str(path): path.read_bytes() for path in targets}
+    applied, failed, restoration = [], [], []
+    write_text, replace_bytes = common.write_text, common.replace_bytes
+
+    def fail_apply(path, *args, **kwargs):
+        if path in original and applied and path != applied[0]:
+            failed.append(path)
+            raise OSError(secret)
+        result = write_text(path, *args, **kwargs)
+        if path in original:
+            test.assertNotEqual(Path(path).read_bytes(), original[path])
+            applied.append(path)
+        return result
+
+    def fail_restore(path, data, **kwargs):
+        if failed and path == applied[0]:
+            test.assertEqual(data, original[path])
+            restoration.append(path)
+            raise OSError(secret)
+        return replace_bytes(path, data, **kwargs)
+
+    def raw_cli(argv):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(argv)
+        return code, out.getvalue().encode("utf-8"), None
+
+    with patch.object(cli, "find_workspace", return_value=ws), \
+            patch.object(common, "write_text", fail_apply), \
+            patch.object(common, "replace_bytes", fail_restore):
+        if transport == "api":
+            with test.assertRaises(PbzError) as caught:
+                invoke()
+            test.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+            text = None
+        elif transport == "cli":
+            code, raw, _error = raw_cli(["--workspace", ws.root, "--project", "Mini", command, *argv])
+            test.assertNotEqual(code, 0)
+            text = raw.decode("utf-8")
+        else:
+            with patch.object(mcp, "_bounded_output",
+                              side_effect=lambda command, *_args: raw_cli(command[3:])) as bounded:
+                out = mcp.call_tool(command, {**args, "workspace": ws.root, "project": "Mini"}, ws.root, None)
+            bounded.assert_called_once()
+            test.assertTrue(out["isError"])
+            text = out["content"][0]["text"]
+
+    test.assertEqual(len(applied), 1)
+    test.assertEqual(failed, list(original.keys() - set(applied)))
+    test.assertEqual(restoration, applied)
+    test.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
+    if text is not None:
+        payload = json.loads(text)
+        test.assertEqual(payload["error"], "RECOVERY_REQUIRED")
+        detail = payload.get("detail", "")
+        for banned in (secret, ws.root, ws.private, "OSError", *original):
+            test.assertNotIn(banned, detail)
+        for body in original.values():
+            test.assertNotIn(body.decode("utf-8"), detail)
+            test.assertNotIn(repr(body), detail)
+
+
 class A11yAtomicTests(unittest.TestCase):
     def _project(self, *, broken=False, mobile=None):
         tmp = tempfile.TemporaryDirectory()
@@ -61,6 +127,25 @@ class A11yAtomicTests(unittest.TestCase):
             for vid, text in mobile.items():
                 _write(os.path.join(base, "visuals", vid, "mobile.json"), text)
         return ws, project
+
+    # PKG-T4-03 T20-8
+    def test_a11y_failed_restoration_requires_recovery(self):
+        for operation in ("a11y", "mobile"):
+            for transport in ("api", "cli", "mcp"):
+                with self.subTest(operation=operation, transport=transport):
+                    old = '{"recoveryCanary": "synthetic original phone bytes", "position": {"x": 5, "y": 7, "width": 40, "height": 45}}'
+                    ws, project = self._project(mobile={"v_ok": old, "v_next": old} if operation == "mobile" else None)
+                    visuals = Path(project.mirror_report, "definition", "pages", "p1", "visuals")
+                    if operation == "mobile":
+                        invoke = lambda: a11y.mobile(ws, project, "Page", "all")
+                        filename, argv, args = "mobile.json", ["Page", "all"], {"page": "Page", "visual": "all"}
+                    else:
+                        invoke = lambda: a11y.fix_tab_order(ws, project, "Page")
+                        filename = "visual.json"
+                        argv = ["--page", "Page", "--fix-tab-order"]
+                        args = {"page": "Page", "fix_tab_order": True}
+                    targets = {visuals / vid / filename for vid in ("v_ok", "v_next")}
+                    assert_recovery_failure(self, ws, targets, invoke, operation, argv, args, transport)
 
     def test_tab_order_write_failure_rolls_back(self):
         ws, project = self._project()
