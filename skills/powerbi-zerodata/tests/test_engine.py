@@ -9700,6 +9700,60 @@ def _run_engine_phases(env: Env, tmp: Path, args, key_holder: dict) -> None:
             test_live_index_binding(env, tmp)
 
 
+class TraceCompletenessTests(unittest.TestCase):
+    # PKG-T4-04 E11-5
+    def run_source(self, name):
+        source = (S / "engine" / f"{name}.cs").read_text(encoding="utf-8")
+        return source.split("public static JsonObject Run(", 1)[1].split("\n    }", 1)[0]
+
+    def test_perf_rejects_incomplete_capture(self):
+        run = self.run_source("Perf")
+        self.assertIn(".CollectComplete(", run, "consumer must collect with completeness")
+        self.assertRegex(run, r"if\s*\(\s*\w*[Ii]ncomplete\s*\)\s*\{?\s*collected\s*=\s*false")
+
+    def test_perf_operation_latch_wraps_run_loop(self):
+        run = self.run_source("Perf")
+        before_loop, loop, after = run.partition("for (int i = 0; i < runs; i++)")
+        self.assertTrue(loop)
+        self.assertIn("ResetOperationLatch()", before_loop)
+        self.assertNotIn("ResetOperationLatch()", after)
+        latch = re.search(r"if\s*\([^\n]*\.OperationIncomplete[^\n]*\)\s*\{([^}]+)\}",
+                          after.split("return Finish(", 1)[0])
+        self.assertIsNotNone(latch)
+        self.assertIn("samples.Clear();", latch[1])
+        self.assertIn("collected = false;", latch[1])
+
+    def test_refresh_emits_incomplete_trace_without_objects(self):
+        run = self.run_source("Refresh")
+        self.assertIn(".CollectComplete(", run, "consumer must collect with completeness")
+        fields = run.split('["status"] = "PASS"', 1)[1]
+        self.assertRegex(fields, r'if\s*\(\s*\w*[Ii]ncomplete\s*\)\s*\{?\s*'
+                         r'fields\["trace"\]\s*=\s*"INCOMPLETE";')
+        self.assertRegex(fields, r'(?s)(?:else\s*\{|if\s*\(\s*!\w*[Ii]ncomplete\s*\)\s*\{?)'
+                         r'[^}]*fields\["objects"\]\s*=')
+
+    def test_refresh_trace_projection(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(S), *sys.path]):
+            from pbz import checks
+
+        ws = SimpleNamespace(private="synthetic-private")
+        project = SimpleNamespace(name="Synthetic")
+        base = {"verb": "refresh", "project": "Synthetic", "status": "PASS"}
+        for fields, expected in (
+            ({"trace": "INCOMPLETE"}, {**base, "trace": "INCOMPLETE"}),
+            ({"trace": "CAPTURED", "objects": [{"duration_band": "FAST"}]}, base),
+            ({"objects": [{"duration_band": "FAST"}]}, base),
+            ({}, base),
+        ):
+            with self.subTest(fields=fields), \
+                 patch.object(checks.desktop, "require_port", return_value=1), \
+                 patch.object(checks, "engine_call", return_value={"ok": True, "status": "PASS", **fields}):
+                self.assertEqual(checks.refresh(ws, project, None), expected)
+
+
 class ChecksInitializationPins(unittest.TestCase):
     @staticmethod
     def source():
@@ -9761,7 +9815,7 @@ def main() -> int:
     # A scanner-suite failure must not hide the engine phases below: run
     # them regardless (when the engine exists) and fold the scanner result
     # into the final exit status.
-    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["ChecksInitializationPins", "CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "EngineExitStatusTests", "JobContainmentTests", "FinalizationTests", "IndexHmacAssertionTests"], module=sys.modules[__name__]))
+    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["ChecksInitializationPins", "TraceCompletenessTests", "CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "EngineExitStatusTests", "JobContainmentTests", "FinalizationTests", "IndexHmacAssertionTests"], module=sys.modules[__name__]))
     if not EXE.is_file():
         print("FAIL engine not built: run dotnet publish (see engine/README.md)")
         return 1 if not scanner_tests.wasSuccessful() else 2
