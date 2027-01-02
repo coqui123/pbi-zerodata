@@ -1036,6 +1036,61 @@ long Allocated(Action run)
     }
 }
 
+// PKG-T4-05 E13-6: Health state names, pending states, and report shape.
+{
+    foreach (int state in new[] { 3, 4, 8, 10 })
+        Check($"E13-6 state {state} is pending", HealthStates.IsPending(state));
+    foreach (int state in new[] { 1, 5, 6, 7, 9, 0, 42 })
+        Check($"E13-6 state {state} is not pending", !HealthStates.IsPending(state));
+
+    foreach (var (state, expected) in new[]
+    {
+        (1, "READY"),
+        (3, "NO_DATA"),
+        (4, "CALCULATION_NEEDED"),
+        (5, "SEMANTIC_ERROR"),
+        (6, "EVALUATION_ERROR"),
+        (7, "DEPENDENCY_ERROR"),
+        (8, "INCOMPLETE"),
+        (9, "SYNTAX_ERROR"),
+        (10, "FORCE_CALCULATION_NEEDED"),
+        (42, "STATE_UNKNOWN"),
+        (-1, "STATE_UNKNOWN"),
+    })
+        Check($"E13-6 state {state} is named {expected}", HealthStates.StateName(state) == expected);
+
+    HealthTable[] tables =
+    [
+        new("A", [1], [4], [1], []),
+        new("B", [3, 8], [1], [5], [1]),
+        new("C", [1], [1, 5], [], []),
+    ];
+    int[] relationships = [1, 7];
+    var errors = new JsonArray();
+    var report = HealthStates.Report(tables, relationships, errors, includeSummary: false);
+    Check("E13-6 lists column-only and partition-pending tables once",
+        JsonNode.DeepEquals(report["unprocessed_tables"], new JsonArray("A", "B")));
+    Check("E13-6 reports object counts", JsonNode.DeepEquals(report["objects"], new JsonObject
+    {
+        ["tables"] = 3,
+        ["columns"] = 4,
+        ["measures"] = 2,
+        ["relationships"] = 2,
+    }));
+    Check("E13-6 passes through errors", ReferenceEquals(report["errors"], errors));
+    Check("E13-6 omits state_summary when disabled", !report.ContainsKey("state_summary"));
+
+    var ordered = HealthStates.Report(
+        [new HealthTable("Z", [1], [4], [], []), new HealthTable("Y", [3], [1], [], [])],
+        [], new JsonArray(), includeSummary: false);
+    Check("E13-6 preserves input table order",
+        JsonNode.DeepEquals(ordered["unprocessed_tables"], new JsonArray("Z", "Y")));
+
+    var withSummary = HealthStates.Report(tables, relationships, new JsonArray(), includeSummary: true);
+    // E13-7 adds the summary. E13-6 omits the key even when requested.
+    Check("E13-6 omits state_summary when enabled", !withSummary.ContainsKey("state_summary"));
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 

@@ -15,6 +15,7 @@
     <Compile Include="../Errors.cs" Link="Errors.cs" />
     <Compile Include="../Json.cs" Link="Json.cs" />
     <Compile Include="../ProvenanceVerdict.cs" Link="ProvenanceVerdict.cs" />
+    <Compile Include="../HealthStates.cs" Link="HealthStates.cs" />
     <Compile Include="../Bounded.cs" Link="Bounded.cs" />
     <Compile Include="../Scrub.cs" Link="Scrub.cs" />
     <Compile Include="../MessageProjection.cs" Link="MessageProjection.cs" />
