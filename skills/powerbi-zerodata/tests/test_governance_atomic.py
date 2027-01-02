@@ -229,7 +229,7 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                       patch.object(common.os, "remove", side_effect=restore)):
                     with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                         self.commit()
-                self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ file\(s\) not restored\)$")
+                self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
                 self.assertNotIn(str(self.target.parent), caught.exception.detail)
                 self.assertIsNone(caught.exception.__cause__)
                 self.assertEqual(list(self.target.parent.iterdir()), [])
@@ -258,7 +258,7 @@ class CommitBytesDirectoryTests(unittest.TestCase):
         with patch.object(common.os, "remove", side_effect=restore):
             with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                 self.commit()
-        self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ file\(s\) not restored\)$")
+        self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
         self.assertNotIn(str(self.target.parent), caught.exception.detail)
         self.assertIsNone(caught.exception.__cause__)
         self.assertTrue(external_candidate.is_dir())
@@ -278,7 +278,7 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                     self.assertEqual(caught.exception.detail, "commit rolled back incompletely")
                     self.assertIsNone(caught.exception.__cause__)
                 else:
-                    self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ file\(s\) not restored\)$")
+                    self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
                     self.assertNotIn(str(self.target.parent), caught.exception.detail)
                     self.assertIsNone(caught.exception.__cause__)
                 self.assertEqual(list(self.target.parent.iterdir()), [])
@@ -314,7 +314,7 @@ class CommitBytesDirectoryTests(unittest.TestCase):
             with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                 self.commit(ops)
         self.assertEqual(caught.exception.detail,
-                         "commit rolled back incompletely (14 file(s) not restored)")
+                         "commit rolled back incompletely (14 rollback failure(s))")
         for path in existing:
             self.assertNotIn(str(path), caught.exception.detail)
         self.assertNotIn("PermissionError", caught.exception.detail)
@@ -363,7 +363,7 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                     self.assertIs(caught.exception.__cause__, error)
                 self.assertFalse(self.target.parent.exists())
                 if leave_foreign:
-                    self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ file\(s\) not restored\)$")
+                    self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
                     self.assertNotIn(str(parent), caught.exception.detail)
                     self.assertEqual((parent / "foreign").read_bytes(), b"foreign")
                 else:
@@ -387,7 +387,7 @@ class CommitBytesDirectoryTests(unittest.TestCase):
             with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                 self.commit([("write", str(self.target), "after")])
         self.assertIsNone(caught.exception.__cause__)
-        self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ file\(s\) not restored\)$")
+        self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
         self.assertNotIn(str(foreign.parent), caught.exception.detail)
         self.assertEqual(list(foreign.parent.iterdir()), [foreign])
 

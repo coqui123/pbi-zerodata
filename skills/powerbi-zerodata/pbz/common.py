@@ -1079,7 +1079,7 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
             if private:
                 raise PbzError("RECOVERY_REQUIRED", "commit rolled back incompletely") from None
             raise PbzError("RECOVERY_REQUIRED",
-                           f"commit rolled back incompletely ({len(restore_fail)} file(s) not restored)") from None
+                           f"commit rolled back incompletely ({len(restore_fail)} rollback failure(s))") from None
         if isinstance(first, PbzError):
             raise first
         if private:
