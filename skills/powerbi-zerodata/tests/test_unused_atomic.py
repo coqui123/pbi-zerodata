@@ -1442,13 +1442,14 @@ class UnusedFilterPathTests(unittest.TestCase):
 
         def fail_manifest(path, *args, **kwargs):
             if os.path.basename(path) == "manifest.json":
-                at_fault.append(path)
-                self.assertFalse(os.path.exists(self._path(project, "tables", "DateTableTemplate_Mid.tmdl")))
-                self.assertNotIn("column ADate", self._read(project, "tables", "Alpha.tmdl"))
-                self.assertNotIn("ref table DateTableTemplate_Mid", self._read(project, "model.tmdl"))
-                rels = self._read(project, "relationships.tmdl")
-                self.assertNotIn("relationship rAB", rels)
-                self.assertNotIn("relationship rBG", rels)
+                # Capture state only; assert outside the rollback handler so an
+                # AssertionError cannot be translated into the expected FAILED.
+                at_fault.append({
+                    "mid_table_exists": os.path.exists(self._path(project, "tables", "DateTableTemplate_Mid.tmdl")),
+                    "alpha": self._read(project, "tables", "Alpha.tmdl"),
+                    "model": self._read(project, "model.tmdl"),
+                    "rels": self._read(project, "relationships.tmdl"),
+                })
                 raise OSError("injected manifest failure")
             return write_text(path, *args, **kwargs)
 
@@ -1456,6 +1457,11 @@ class UnusedFilterPathTests(unittest.TestCase):
             unused.remove(ws, project, only=["column"])
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertEqual(len(at_fault), 1)
+        self.assertFalse(at_fault[0]["mid_table_exists"])
+        self.assertNotIn("column ADate", at_fault[0]["alpha"])
+        self.assertNotIn("ref table DateTableTemplate_Mid", at_fault[0]["model"])
+        self.assertNotIn("relationship rAB", at_fault[0]["rels"])
+        self.assertNotIn("relationship rBG", at_fault[0]["rels"])
         self.assertEqual(_bytes(ws.root), before)
 
 
