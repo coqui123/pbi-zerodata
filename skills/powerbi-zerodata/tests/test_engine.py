@@ -2981,6 +2981,7 @@ if (probeColumn != null)
                 {
                     expected["blank_bucket"] = Buckets.Share(stats.Blanks, stats.Blanks);
                     expected["card_bucket"] = Buckets.Count(stats.Distinct);
+                    if (date) expected["year_span_bucket"] = "none";
                 }
             }
             T(JsonNode.DeepEquals(result, expected), $"{label}: exact column shape and values");

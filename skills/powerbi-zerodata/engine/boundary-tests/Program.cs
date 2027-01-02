@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -25,6 +26,10 @@ const string budgetMessage = "candidate folder exceeds snapshot budget";
 
 // E05-9: Run owns snapshot cleanup. The copy seam also takes a real cancellation token.
 {
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    static extern bool CreateSymbolicLink(string linkPath, string targetPath, uint flags);
+
     var limits = typeof(TmdlValidate).GetField("CopyLimitsForTests", seams);
     var during = typeof(TmdlValidate).GetField("DuringCopyFileForTests", seams);
     var beforeInventory = typeof(TmdlValidate).GetField("BeforeInventoryForTests", seams)!;
@@ -39,12 +44,23 @@ const string budgetMessage = "candidate folder exceeds snapshot budget";
         void Snapshot(string label, (int, int, long, int) budget, Action<string> arrange,
             Func<Exception?, bool> expected, Action<string>? onChunk = null)
         {
-            var root = Directory.CreateTempSubdirectory("pbz-copy-budget-");
+            DirectoryInfo? root = null;
             try
             {
-                string folder = root.CreateSubdirectory("candidate").FullName;
-                string scratch = root.CreateSubdirectory("private").FullName;
-                arrange(folder);
+                string folder;
+                string scratch;
+                try
+                {
+                    root = Directory.CreateTempSubdirectory("pbz-copy-budget-");
+                    folder = root.CreateSubdirectory("candidate").FullName;
+                    scratch = root.CreateSubdirectory("private").FullName;
+                    arrange(folder);
+                }
+                catch (Exception ex)
+                {
+                    Check("E05-9 " + label + " arrange", false, $"{ex.GetType().Name}: {ex.Message}");
+                    return;
+                }
                 var req = Req.Parse(new JsonObject
                 {
                     ["folder"] = folder, ["private_dir"] = scratch
@@ -68,7 +84,7 @@ const string budgetMessage = "candidate folder exceeds snapshot budget";
                 beforeInventory.SetValue(null, null);
                 during.SetValue(null, null);
                 limits.SetValue(null, null);
-                root.Delete(recursive: true);
+                root?.Delete(recursive: true);
             }
         }
 
@@ -116,14 +132,11 @@ const string budgetMessage = "candidate folder exceeds snapshot budget";
 
         Snapshot("link refusal precedes entry budget", (0, 10, 1024, 5), folder =>
         {
-            // A Windows junction exercises the reparse-point check without symlink privileges.
-            string target = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "target")).FullName;
-            using var command = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-                "cmd.exe", $"/d /c mklink /J \"{Path.Combine(folder, "link")}\" \"{target}\"")
-                { UseShellExecute = false, RedirectStandardOutput = true })!;
-            command.StandardOutput.ReadToEnd();
-            command.WaitForExit();
-            if (command.ExitCode != 0) throw new IOException("could not create test junction");
+            string target = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "link target")).FullName;
+            const uint directory = 0x1;
+            const uint allowUnprivilegedCreate = 0x2;
+            if (!CreateSymbolicLink(Path.Combine(folder, "link"), target, directory | allowUnprivilegedCreate))
+                throw new IOException($"could not create test symlink (Win32 error {Marshal.GetLastWin32Error()})");
         }, ex => ex is EngineException { Class: ErrorClass.OTHER }
             && ex.Message == "refusing to read through a link");
 
