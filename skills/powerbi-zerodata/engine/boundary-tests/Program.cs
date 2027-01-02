@@ -1086,9 +1086,34 @@ long Allocated(Action run)
     Check("E13-6 preserves input table order",
         JsonNode.DeepEquals(ordered["unprocessed_tables"], new JsonArray("Z", "Y")));
 
-    var withSummary = HealthStates.Report(tables, relationships, new JsonArray(), includeSummary: true);
-    // E13-7 adds the summary. E13-6 omits the key even when requested.
-    Check("E13-6 omits state_summary when enabled", !withSummary.ContainsKey("state_summary"));
+}
+
+// PKG-T4-05 E13-7: Opt-in health state counts and serialized kind order.
+{
+    var report = HealthStates.Report(
+        [new("A", [1, 3], [4, 4, 42], [1, 5], [9]), new("B", [], [1], [], [])],
+        [1, 7, -1], new JsonArray(), includeSummary: true);
+    var expected = JsonNode.Parse("""
+        {
+          "measure": {"READY": 1, "SEMANTIC_ERROR": 1},
+          "column": {"CALCULATION_NEEDED": 2, "STATE_UNKNOWN": 1, "READY": 1},
+          "partition": {"READY": 1, "NO_DATA": 1},
+          "hierarchy": {"SYNTAX_ERROR": 1},
+          "relationship": {"READY": 1, "DEPENDENCY_ERROR": 1, "STATE_UNKNOWN": 1}
+        }
+        """);
+    Check("E13-7 reports exact state_summary counts",
+        JsonNode.DeepEquals(report["state_summary"], expected));
+
+    var serialized = JsonNode.Parse(report.ToJsonString());
+    Check("E13-7 serializes state_summary kinds in order",
+        serialized?["state_summary"] is JsonObject summary &&
+        summary.Select(entry => entry.Key).SequenceEqual(
+            new[] { "measure", "column", "partition", "hierarchy", "relationship" }));
+
+    var empty = HealthStates.Report([], [], new JsonArray(), includeSummary: true);
+    Check("E13-7 reports an empty state_summary for an empty model",
+        empty["state_summary"] is JsonObject { Count: 0 });
 }
 
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");

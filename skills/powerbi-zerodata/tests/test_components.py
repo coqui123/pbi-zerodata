@@ -19,6 +19,7 @@ import types
 import subprocess
 import time
 from pathlib import Path
+from unittest import TestCase
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1144,6 +1145,47 @@ class MonolithHygieneProbeTests(__import__("unittest").TestCase):
         self.assertFalse("validate.report_author" + " = lambda" in body,
                          "validator assigned directly")
         self.assertTrue("TemporaryDirectory" in body, "workspace unmanaged")
+
+
+# PKG-T4-05 E13-7: Opt-in health state summary contract and projection.
+class HealthStateSummaryTests(TestCase):
+    def setUp(self):
+        from jsonschema import Draft202012Validator
+
+        schema = load(Path(SKILL) / "engine" / "contract.schema.json")
+        self.validator = Draft202012Validator(schema)
+        self.legacy = {
+            "ok": True,
+            "verb": "health",
+            "objects": {"tables": 1, "columns": 2, "measures": 1, "relationships": 0},
+            "errors": [],
+            "unprocessed_tables": [],
+        }
+        self.summary = {"measure": {"READY": 1}, "column": {"STATE_UNKNOWN": 2}}
+
+    def test_legacy_response_is_valid(self):
+        self.assertTrue(self.validator.is_valid(self.legacy))
+
+    def test_opted_in_response_is_valid(self):
+        self.assertTrue(self.validator.is_valid(dict(self.legacy, state_summary=self.summary)))
+
+    def test_invalid_summaries_are_rejected(self):
+        variants = {
+            "bad kind": {"table": {"READY": 1}},
+            "bad state name": {"measure": {"STATE_42": 1}},
+            "negative count": {"measure": {"READY": -1}},
+            "extra summary property": {**self.summary, "total": 3},
+            "extra state property": {**self.summary, "measure": {"READY": 1, "total": 1}},
+        }
+        for label, summary in variants.items():
+            with self.subTest(label=label):
+                self.assertFalse(self.validator.is_valid(dict(self.legacy, state_summary=summary)))
+
+    def test_projection_preserves_opted_in_response(self):
+        from pbz.engine import _contract_project
+
+        response = dict(self.legacy, state_summary=self.summary)
+        self.assertEqual(_contract_project("health", response), response)
 
 
 if __name__ == "__main__":
