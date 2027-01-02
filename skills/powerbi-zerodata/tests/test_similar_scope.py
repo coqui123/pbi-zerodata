@@ -356,10 +356,21 @@ SALES = (
 
     "\tmeasure ConcatxSortCtrlA = SUMX(Other, SUMX(Sales, LEN(CONCATENATEX(Other, Other[Price], \",\", [Price], ASC))))\n\n"
     "\tmeasure ConcatxSortCtrlB = SUMX(Other, SUMX(Sales, LEN(CONCATENATEX(Other, Other[Price], \",\", Other[Price], ASC))))\n\n"
+    # T06-10: Sales-homed measure with the same qualified format as OthFmtA.
+    "\tmeasure OthFmtC = 1\n\t\tformatStringDefinition = IF(Other[ShadowM] > 0, \"0.0\", \"0%\")\n\n"
 )
 OTHER = (
     "table Other\n\n"
     "\tmeasure OtherRows = COUNTROWS()\n\n"
+    # T06-10: Other-homed iterator and dynamic format measures.
+    "\tmeasure OthBareA = SUMX(Other, [Price])\n\n"
+    "\tmeasure OthBareB = SUMX(Other, Other[Price])\n\n"
+    "\tmeasure OthBareNeg = SUMX(Other, Sales[Price])\n\n"
+    "\tmeasure OthNestA = SUMX(Sales, SUMX(Other, [Price]))\n\n"
+    "\tmeasure OthNestB = SUMX(Sales, SUMX(Other, Other[Price]))\n\n"
+    "\tmeasure OthNestNeg = SUMX(Sales, SUMX(Other, Sales[Price]))\n\n"
+    "\tmeasure OthFmtA = 1\n\t\tformatStringDefinition = IF(Other[ShadowM] > 0, \"0.0\", \"0%\")\n\n"
+    "\tmeasure OthFmtB = 1\n\t\tformatStringDefinition = IF(Sales[ShadowM] > 0, \"0.0\", \"0%\")\n\n"
     "\tcolumn Price\n\t\tdataType: int64\n\t\tsourceColumn: Price\n\n"
     "\tcolumn ShadowM\n\t\tdataType: int64\n\t\tsourceColumn: ShadowM\n\n"
 )
@@ -514,7 +525,13 @@ class SimilarScopeTests(unittest.TestCase):
               "ClauseNestCtrlA", "ClauseNestCtrlB", "RowOuterCtrlA", "RowOuterCtrlB",
               "VarRowCtrlA", "VarRowCtrlB", "ExprCapCtrlA", "ExprCapCtrlB",
               "VarRefCtrlA", "VarRefCtrlB", "SwiCapCtrlA", "SwiCapCtrlB",
-              "VarPredCtrlA", "VarPredCtrlB")} | {("Other", "OtherRows")},
+              "VarPredCtrlA", "VarPredCtrlB")}
+            # T06-10: Include all nine added measures in the exact inventory.
+            | {("Sales", "OthFmtC")}
+            | {("Other", name) for name in (
+                "OtherRows", "OthBareA", "OthBareB", "OthBareNeg", "OthNestA",
+                "OthNestB", "OthNestNeg", "OthFmtA", "OthFmtB",
+            )},
         )
 
     def _canon(self, name):
@@ -615,7 +632,9 @@ class SimilarScopeTests(unittest.TestCase):
 
         shapes = {frozenset(row["measures"]): row for row in result["same_shape"]}
         self.assertIs(shapes[frozenset(("[FiltCountA]", "[FiltCountB]"))]["uncertain"], True)
-        self.assertIs(shapes[frozenset(("[IterA]", "[IterB]"))]["uncertain"], False)
+        # T06-10: The Other-homed nested iterators join the same shape group.
+        nested = frozenset(("[IterA]", "[IterB]", "[OthNestA]", "[OthNestB]", "[OthNestNeg]"))
+        self.assertIs(shapes[nested]["uncertain"], False)
 
         pairs = {(row["a"], row["b"]): row for row in result["pairs"]}
         self.assertIs(pairs["[CalcPred2A]", "[CalcPred3B]"]["uncertain"], True)
@@ -705,6 +724,32 @@ class SimilarScopeTests(unittest.TestCase):
     def test_uncertain_dynamic_format_is_refused(self):
         with self.assertRaises(PbzError) as caught:
             consolidate.merge(self.ws, self.project, "FmtShadowB", "FmtShadowA", dry_run=True)
+        self.assertEqual(caught.exception.code, "FORMAT_DIFFERS")
+
+    # T06-10: Bare iterator columns bind to Other in single and nested scopes.
+    def test_other_homed_iterator_bindings(self):
+        key = self._key("OthBareA")
+        self.assertIn("other[price]", key)
+        self.assertNotIn("sales[price]", key)
+        for into, qualified, different in (
+            ("OthBareA", "OthBareB", "OthBareNeg"),
+            ("OthNestA", "OthNestB", "OthNestNeg"),
+        ):
+            with self.subTest(into=into):
+                self._assert_certain_pair(into, qualified)
+                with self.assertRaises(PbzError) as caught:
+                    consolidate.merge(self.ws, self.project, different, into, dry_run=True)
+                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+
+    # T06-10: Moving the same expression across homes preserves iterator binding.
+    def test_cross_home_nested_iterator_merge_preview(self):
+        self._assert_certain_pair("OthNestA", "IterA")
+
+    # T06-10: Qualified dynamic formats distinguish the Other column and Sales measure.
+    def test_cross_home_qualified_dynamic_format_merge_preview(self):
+        self._assert_certain_pair("OthFmtA", "OthFmtC")
+        with self.assertRaises(PbzError) as caught:
+            consolidate.merge(self.ws, self.project, "OthFmtB", "OthFmtA", dry_run=True)
         self.assertEqual(caught.exception.code, "FORMAT_DIFFERS")
 
     def test_substitutewithindex_nested_iterator_stays_certain(self):
