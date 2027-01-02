@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -2107,9 +2108,121 @@ class T310T147WitnessTests(__import__("unittest").TestCase):
         )
 
 
+# T14-10: harness witnesses run outside the decision-table tally.
+class T1410GuardTests(unittest.TestCase):
+    def test_strict_skip_defaults_and_overrides(self):
+        from test_guard import _strict_skips
+
+        for environ, platform, expected in (
+            ({}, "win32", True),
+            ({"PBZ_GUARD_ALLOW_SKIPS": "1"}, "win32", False),
+            ({}, "posix", False),
+            ({"PBZ_GUARD_STRICT_SKIPS": "1"}, "posix", True),
+        ):
+            with self.subTest(environ=environ, platform=platform):
+                self.assertEqual(_strict_skips(environ, platform), expected)
+
+    def test_strict_exit_for_platform_dependent_skips(self):
+        with patch.dict(os.environ, {"PBZ_GUARD_STRICT_SKIPS": "1"}):
+            for name in ("log junction unavailable", "link dotdot unavailable", "memo skip: retarget"):
+                with self.subTest(name=name):
+                    self.assertNotEqual(_exit_code([(name, "skip")]), 0)
+            self.assertEqual(_exit_code([("memo skip: deep nest fixture unavailable", "skip")]), 0)
+
+    @unittest.skipUnless(os.name == "posix", "junction-unavailable witness requires POSIX")
+    def test_posix_junction_skip_subprocess_exit(self):
+        script = (
+            "import test_guard as guard; guard._log_junction(); "
+            "assert guard._RECORDS == [('log junction unavailable', 'skip')], guard._RECORDS; "
+            "raise SystemExit(guard._exit_code(guard._RECORDS))"
+        )
+        for strict in ("0", "1"):
+            with self.subTest(strict=strict):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script], cwd=HERE,
+                    env=dict(os.environ, PBZ_GUARD_STRICT_SKIPS=strict, PBZ_GUARD_ALLOW_SKIPS="0"),
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(result.stderr, "")
+                self.assertIn("SKIP", result.stdout)
+                if strict == "1":
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0)
+
+    def test_skip_opt_out_exits_zero(self):
+        with patch.dict(os.environ, {"PBZ_GUARD_ALLOW_SKIPS": "1", "PBZ_GUARD_STRICT_SKIPS": "0"}):
+            self.assertEqual(_exit_code([("log junction unavailable", "skip")]), 0)
+
+    def test_case_selection_evaluates_only_matching_table_case(self):
+        self.addCleanup(_RECORDS.__setitem__, slice(None), list(_RECORDS))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--case", "file tool malformed"]), 0)
+        self.assertEqual(_RECORDS, [
+            ("generic file tool malformed path [claude]", "pass"),
+            ("generic file tool malformed path [codex]", "pass"),
+        ])
+        self.assertIn("2/2 passed, 0 skipped", output.getvalue())
+
+    def test_case_selection_without_match_exits_two(self):
+        self.addCleanup(_RECORDS.__setitem__, slice(None), list(_RECORDS))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--case", "no-such-t14-10-case"]), 2)
+
+    def test_deep_nest_makedirs_handles_oserror(self):
+        # The deep fixture is reached only through platform-dependent link setup.
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        memo = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_private_root_memo")
+        for node in ast.walk(memo):
+            if not isinstance(node, ast.Try):
+                continue
+            covers_makedirs = any(
+                isinstance(call, ast.Call) and ast.unparse(call.func) == "os.makedirs"
+                and call.args and ast.unparse(call.args[0]) == "store_d"
+                for statement in node.body for call in ast.walk(statement)
+            )
+            if covers_makedirs and any(
+                handler.type is not None and ast.unparse(handler.type) == "OSError"
+                and any(isinstance(value, ast.Constant)
+                        and value.value == "memo skip: deep nest fixture unavailable"
+                        for value in ast.walk(handler))
+                for handler in node.handlers
+            ):
+                return
+        self.fail("Expected deep-nest makedirs to catch OSError and record its fixture skip")
+
+    def test_policy_budget_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = build(tmp)["ws"]
+            policy_path = Path(ws) / ".pbz" / "policy.json"
+            original = json.loads(policy_path.read_text(encoding="utf-8"))
+            budgets = {
+                "session_checks": 300, "per_target": 60, "constants_per_target": 3,
+                "probes_per_day": 100, "snapshot_queries_per_day": 200, "smoke_runs_per_day": 50,
+            }
+            original["budgets"] = budgets
+            policy_path.write_text(json.dumps(original), encoding="utf-8")
+            home = os.path.join(tmp, "home")
+            env = dict(os.environ, PBZ_PRIVATE_ROOT=os.path.join(tmp, "private"),
+                       HOME=home, USERPROFILE=home)
+            for key, limit in budgets.items():
+                for delta, expected in ((1, "loosen"), (-1, None)):
+                    with self.subTest(key=key, delta=delta):
+                        changed = {**original, "budgets": {**budgets, key: limit + delta}}
+                        event = pre("Write", {"file_path": str(policy_path),
+                                              "content": json.dumps(changed)}, ws)
+                        for agent in ("claude", "codex"):
+                            _, diagnostic, passed = _case_outcome(
+                                f"T14-10 budget pin {key} {delta:+d}",
+                                event, expected, agent, env=env)
+                            self.assertTrue(passed, diagnostic)
+
+
 if __name__ == "__main__":
     _witness = __import__("unittest").TestLoader().loadTestsFromTestCase(T310T1411WitnessTests)
     _witness.addTests(__import__("unittest").TestLoader().loadTestsFromTestCase(T310T147WitnessTests))
+    _witness.addTests(unittest.TestLoader().loadTestsFromTestCase(T1410GuardTests))
     if not __import__("unittest").TextTestRunner(verbosity=1).run(_witness).wasSuccessful():
         sys.exit(1)
     test_guard_launches_use_fixture_private_root()
