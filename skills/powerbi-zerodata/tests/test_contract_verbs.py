@@ -646,6 +646,32 @@ class ContractVerbTests(unittest.TestCase):
         with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as handle:
             cls._schema = json.load(handle)
 
+    # E08-15: the shape bucket vocabulary is closed in projection and in the schema.
+    def test_e08_15_probe_year_span_bucket_projection(self):
+        request = {"table": "Sales", "columns": ["Date", "Amount"], "disclosure": "shape"}
+        date = {"column": "Date", "type": "dateTime", "has_future_dates": False}
+        amount = {"column": "Amount", "type": "double", "has_negatives": True}
+        envelope = {"ok": True, "verb": "probe", "table": "Sales"}
+        for bucket in ("none", "1", "2-5", "6-10", "11-25", "26-50", "51+"):
+            with self.subTest(bucket=bucket):
+                response = {**envelope, "columns": [{**date, "year_span_bucket": bucket}, amount]}
+                self.assertEqual(engine._project("probe", response, request), response)
+        for bucket in ("", "2-4", "1900", 1, True, None, {"year": 1900}, ["1"]):
+            with self.subTest(malformed=bucket):
+                response = {**envelope, "columns": [{**date, "year_span_bucket": bucket}, amount]}
+                self.assertEqual(engine._project("probe", response, request),
+                                 {**envelope, "columns": [amount]})
+
+    def test_e08_15_probe_schema_year_span_bucket_enum(self):
+        defs = self._schema["$defs"]
+        properties = defs["probe"]["properties"]["columns"]["items"]["properties"]
+        self.assertIn("year_span_bucket", properties)
+        bucket = properties["year_span_bucket"]
+        if "$ref" in bucket:
+            bucket = defs[bucket["$ref"].removeprefix("#/$defs/")]
+        self.assertCountEqual(bucket.get("enum", []),
+                              ["none", "1", "2-5", "6-10", "11-25", "26-50", "51+"])
+
     def test_probe_flags_flow_and_bad_siblings_are_rejected(self):
         req = {"table": "Sales", "columns": ["Amount", "Date"], "disclosure": "shape"}
         valid = {"column": "Amount", "type": "double", "has_blanks": False, "has_negatives": True,
