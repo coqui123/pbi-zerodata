@@ -375,6 +375,41 @@ class CliMcpParityTests(unittest.TestCase):
     def setUpClass(cls):
         cls.commands = _subcommands(cli.argument_parser())
 
+    def test_probe_envelope_and_exit_code_match_mcp(self):
+        from pbz import checks
+        from pbz.common import PbzError
+
+        with tempfile.TemporaryDirectory() as workspace:
+            with open(os.path.join(workspace, "Mini.pbip"), "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            argv = ["--workspace", workspace, "--project=Mini", "probe", "Sales", "--columns", "Amount"]
+            for error in (None, "ENGINE_UNAVAILABLE", "REFUSED"):
+                with self.subTest(error=error):
+                    stdout = io.StringIO()
+                    failure = PbzError(error, "synthetic failure") if error else None
+                    with patch.object(checks, "probe", return_value={"verb": "probe", "table": "Sales"},
+                                      side_effect=failure) as probe, contextlib.redirect_stdout(stdout):
+                        code = cli.main(argv.copy())
+                    self.assertEqual(probe.call_count, 1)
+                    self.assertEqual(probe.call_args.args[2:], ("Sales", ["Amount"]))
+                    raw = stdout.getvalue().encode("utf-8")
+                    payload = json.loads(raw)
+                    self.assertEqual(code != 0, error is not None)
+                    if error:
+                        self.assertIs(payload["ok"], False)
+                        self.assertEqual(payload["error"], error)
+                    else:
+                        self.assertEqual(payload["verb"], "probe")
+                        self.assertEqual(payload["table"], "Sales")
+
+                    with patch.object(mcp, "_bounded_output", return_value=(code, raw, None)) as child:
+                        result = mcp.call_tool("probe", {"table": "Sales", "columns": ["Amount"]},
+                                               workspace, "Mini")
+                    self.assertEqual(child.call_count, 1)
+                    self.assertEqual(child.call_args.args[0][3:], argv)
+                    self.assertEqual(result, {"content": [{"type": "text", "text": raw.decode("utf-8").strip()}],
+                                              "isError": code != 0})
+
     def test_parser_construction_preserves_streams_and_argv(self):
         for build in (cli.argument_parser, lambda: cli.main(parser_only=True)):
             out, err = RecordingStream(), RecordingStream()
