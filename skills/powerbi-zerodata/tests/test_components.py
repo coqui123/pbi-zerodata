@@ -19,13 +19,15 @@ import types
 import subprocess
 import time
 from pathlib import Path
-from unittest import TestCase
+from unittest import SkipTest, TestCase
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
+import _junction  # noqa: E402
+import canary_scan  # noqa: E402
 import test_parity  # noqa: E402
 from pbz import author, common, components, filters, mirror, pbircheck, usage, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
@@ -1186,6 +1188,124 @@ class HealthStateSummaryTests(TestCase):
 
         response = dict(self.legacy, state_summary=self.summary)
         self.assertEqual(_contract_project("health", response), response)
+
+
+# PKG-T4-05 R05-9
+class DiagnosticRedactionTests(TestCase):
+    class FakeCase:
+        def skipTest(self, message):
+            raise SkipTest(message)
+
+        def fail(self, message):
+            raise AssertionError(message)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def assert_scan_error(self, result, reason, operation, error):
+        self.assertFalse(result["completed"])
+        failure = result["failures"][0]
+        self.assertEqual(failure["reason"], reason)
+        self.assertNotIn(error.strerror, json.dumps(result))
+        expected = {
+            "operation": operation,
+            "error_type": type(error).__name__,
+            "errno": error.errno,
+        }
+        if hasattr(error, "winerror"):
+            expected["winerror"] = error.winerror
+        self.assertEqual(failure.get("diagnostic"), expected)
+
+    def test_canary_read_error(self):
+        (self.root / "sample.txt").write_text("sample", encoding="utf-8")
+        error = PermissionError(13, "secret-content-marker")
+
+        def read(path):
+            raise error
+
+        result = canary_scan.scan([self.root], excluded=(), read=read)
+        self.assert_scan_error(result, "read error", "read", error)
+
+    def test_canary_enumeration_error(self):
+        (self.root / "sample.txt").write_text("sample", encoding="utf-8")
+        error = OSError(5, "enum-secret")
+
+        def walk(root, *, onerror):
+            onerror(error)
+            return iter(())
+
+        result = canary_scan.scan([self.root], excluded=(), walk=walk)
+        self.assert_scan_error(result, "enumeration error", "enumerate", error)
+
+    def test_canary_resolution_error(self):
+        excluded = self.root / "sample.txt"
+        excluded.write_text("sample", encoding="utf-8")
+        error = OSError(22, "resolve-secret")
+        original_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            if path == excluded:
+                raise error
+            return original_resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", resolve):
+            result = canary_scan.scan([self.root], excluded=[excluded])
+        self.assert_scan_error(result, "resolution error", "resolve", error)
+
+    def make_junction(self):
+        return _junction.make_junction(
+            self.FakeCase(), str(self.root / "link"), str(self.root)
+        )
+
+    def test_junction_non_windows_skip(self):
+        with patch.object(_junction.os, "name", "posix"):
+            with patch.object(_junction.subprocess, "run") as run:
+                with self.assertRaises(SkipTest) as raised:
+                    self.make_junction()
+        run.assert_not_called()
+        self.assertEqual(
+            str(raised.exception),
+            "creating a junction is unavailable: non-Windows platform",
+        )
+
+    def test_junction_cmd_not_found_skip(self):
+        with patch.object(_junction.os, "name", "nt"):
+            with patch.object(_junction.subprocess, "run", side_effect=FileNotFoundError):
+                with self.assertRaises(SkipTest) as raised:
+                    self.make_junction()
+        self.assertEqual(
+            str(raised.exception), "creating a junction is unavailable: cmd not found"
+        )
+
+    def test_junction_launch_error(self):
+        error = PermissionError(13, r"C:\secret\path")
+        with patch.object(_junction.os, "name", "nt"):
+            with patch.object(_junction.subprocess, "run", side_effect=error):
+                with self.assertRaises(AssertionError) as raised:
+                    self.make_junction()
+        message = str(raised.exception)
+        self.assertIn("PermissionError", message)
+        self.assertIn("13", message)
+        self.assertNotIn("secret", message)
+
+    def test_junction_nonzero_exit(self):
+        stdout = br"C:\secret\link alternate"
+        stderr = b"sensitive-stderr"
+        completed = subprocess.CompletedProcess(["cmd"], 5, stdout, stderr)
+        with patch.object(_junction.os, "name", "nt"):
+            with patch.object(_junction.subprocess, "run", return_value=completed):
+                with self.assertRaises(AssertionError) as raised:
+                    self.make_junction()
+        message = str(raised.exception)
+        self.assertIn("mklink exited 5", message)
+        for payload in (stdout, stderr):
+            with self.subTest(byte_count=len(payload)):
+                self.assertRegex(message, rf"\b{len(payload)}\b")
+        for private_text in ("secret", "sensitive", "alternate"):
+            with self.subTest(private_text=private_text):
+                self.assertNotIn(private_text, message)
 
 
 if __name__ == "__main__":
