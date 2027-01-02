@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Reflection;
+#if !BOUNDARY_TESTS
 using AMO = Microsoft.AnalysisServices;
+#endif
 
 namespace PbzEngine;
 
@@ -90,6 +92,7 @@ public sealed class EngineTrace : IDisposable
     /// <summary>Whether the trace is currently started.</summary>
     public bool Started { get; private set; }
 
+#if !BOUNDARY_TESTS
     /// <summary>Starts a trace, or returns null when setup fails. The caller still completes the verb.</summary>
     public static EngineTrace? TryStart(object server, IReadOnlyList<string> eventNames, Ctx ctx)
     {
@@ -111,6 +114,7 @@ public sealed class EngineTrace : IDisposable
             return null;
         }
     }
+#endif
 
     public void Arm()
     {
@@ -155,18 +159,24 @@ public sealed class EngineTrace : IDisposable
             if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
             _accept = false;
             _generation++;
-            var copy = new List<Hit>(_hits.Count);
-            foreach (var hit in _hits)
-            {
-                // Refresh treats every negative duration as zero and then emits a band.
-                // Plan text on other classes stays in the process; raw milliseconds are not emitted.
-                if (hit.Duration == Hit.MissingDuration && hit.Class == "ProgressReportEnd")
-                    continue;
-                copy.Add(hit);
-            }
+            var copy = FilterCollected(_hits);
             _hits.Clear();
             return copy;
         }
+    }
+
+    internal static List<Hit> FilterCollected(IEnumerable<Hit> hits)
+    {
+        var copy = new List<Hit>(hits.TryGetNonEnumeratedCount(out int count) ? count : 0);
+        foreach (var hit in hits)
+        {
+            // Refresh treats every negative duration as zero and then emits a band.
+            // Plan text on other classes stays in the process; raw milliseconds are not emitted.
+            if (hit.Duration == Hit.MissingDuration && hit.Class == "ProgressReportEnd")
+                continue;
+            copy.Add(hit);
+        }
+        return copy;
     }
 
     public void Dispose()
@@ -220,6 +230,7 @@ public sealed class EngineTrace : IDisposable
         }
     }
 
+#if !BOUNDARY_TESTS
     bool Attach(object server, IReadOnlyList<string> eventNames)
     {
         lock (_gate)
@@ -287,6 +298,7 @@ public sealed class EngineTrace : IDisposable
         Started = true;
         return true;
     }
+#endif
 
     static object? InvokeAdd(object collection, object value)
     {
@@ -300,6 +312,7 @@ public sealed class EngineTrace : IDisposable
         return method?.Invoke(collection, new[] { value });
     }
 
+#if !BOUNDARY_TESTS
     void Handle(object sender, AMO.TraceEventArgs args)
     {
         int token = CaptureToken();
@@ -315,6 +328,7 @@ public sealed class EngineTrace : IDisposable
             // a bad event must not tear the trace down
         }
     }
+#endif
 
     int CaptureToken()
     {
@@ -331,39 +345,52 @@ public sealed class EngineTrace : IDisposable
         }
     }
 
+#if !BOUNDARY_TESTS
     /// <summary>
     /// Each of <c>EventSubclass</c>, <c>Duration</c>, <c>ObjectName</c>, <c>SessionID</c> and
     /// <c>TextData</c> is read in its own guard. One missing column must not discard the rest.
     /// Plan text stays on the hit. It is not written anywhere.
     /// </summary>
-    static Hit? ReadHit(AMO.TraceEventArgs args)
+    static Hit? ReadHit(AMO.TraceEventArgs args) =>
+        ReadHitFields(
+            () => args.EventClass.ToString(),
+            () => args.EventSubclass.ToString(),
+            () => args.Duration,
+            () => args.ObjectName,
+            () => args.SessionID,
+            () => args.TextData);
+#endif
+
+    internal static Hit? ReadHitFields(
+        Func<string> readClass, Func<string> readSubclass, Func<long> readDuration,
+        Func<string?> readObjectName, Func<string?> readSessionId, Func<string?> readTextData)
     {
         string cls;
-        try { cls = args.EventClass.ToString(); }
+        try { cls = readClass(); }
         catch { return null; }
 
         string subclass = "";
-        try { subclass = args.EventSubclass.ToString(); }
+        try { subclass = readSubclass(); }
         catch { }
 
         long duration = Hit.MissingDuration;
         try
         {
-            long raw = args.Duration;
+            long raw = readDuration();
             duration = raw < 0 ? 0 : raw;
         }
         catch { }
 
         string objectName = "";
-        try { objectName = args.ObjectName ?? ""; }
+        try { objectName = readObjectName() ?? ""; }
         catch { }
 
         string session = "";
-        try { session = args.SessionID ?? ""; }
+        try { session = readSessionId() ?? ""; }
         catch { }
 
         string text = "";
-        try { text = Clip(args.TextData ?? "", cls); }
+        try { text = Clip(readTextData() ?? "", cls); }
         catch { }
 
         return new Hit

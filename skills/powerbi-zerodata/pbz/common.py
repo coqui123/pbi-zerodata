@@ -871,6 +871,69 @@ def _checked_op(op) -> tuple:
     return ("delete", path)
 
 
+def _commit_ancestors(path: str, root: str | None) -> list[str]:
+    if root is None:
+        return []
+    boundary = os.path.normcase(os.path.abspath(root))
+    parent = os.path.dirname(os.path.abspath(path))
+    ancestors = []
+    while os.path.normcase(parent) != boundary:
+        above = os.path.dirname(parent)
+        if above == parent:
+            return []
+        ancestors.append(parent)
+        parent = above
+    return ancestors
+
+
+def _commit_dir_stat(path: str) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _commit_plain_chain(chain: list[str], root: str, identity: tuple[int, int] | None) -> bool:
+    try:
+        info = os.lstat(root)
+    except OSError:
+        raise PbzError("UNSAFE_PATH", "directory cleanup could not verify the trust root") from None
+    if (info.st_dev, info.st_ino) != identity:
+        raise PbzError("UNSAFE_PATH", "directory cleanup encountered a changed trust root")
+    for parent in reversed(chain):
+        info = os.lstat(parent)
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_reparse_tag", None) in _LINK_TAGS
+                or _reparse_link(parent)):
+            raise PbzError("UNSAFE_PATH", "directory cleanup encountered a link")
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
+
+
+def _commit_remove_dir(chain: list[str], root: str, identity: tuple[int, int] | None,
+                       unresolved: bool) -> None:
+    import errno
+
+    path = chain[0]
+    try:
+        if not _commit_plain_chain(chain, root, identity):
+            return
+        try:
+            os.rmdir(path)
+        except OSError as error:
+            if (error.errno not in (errno.ENOTEMPTY, errno.EEXIST)
+                    and getattr(error, "winerror", None) != 145):
+                raise
+            if _commit_plain_chain(chain, root, identity) and (not os.listdir(path) or unresolved):
+                raise
+    except OSError as error:
+        if (isinstance(error, (FileNotFoundError, NotADirectoryError))
+                or error.errno == errno.ENOTDIR or getattr(error, "winerror", None) == 267):
+            return
+        raise
+
+
 def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = None,
                  roots: dict | None = None, expected: dict | None = None) -> None:
     """Apply ('write', path, text, bom), ('write_bytes', path, data) and ('delete', path) as one edit.
@@ -879,7 +942,8 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
     opened and is not restored. `root` is the trust root for every op; `roots` overrides
     it per path. Deletes use that same containment, including while rolling back.
     `expected` binds planned writes to current bytes; a mismatch refuses the entire edit.
-    On failure, snapshots are restored through the same root checks.
+    On failure, snapshots are restored through the same root checks, then empty
+    directories created during write attempts are removed below each trust root.
     """
     checked = [_checked_op(op) for op in ops]
     for kind, path, *_rest in checked:
@@ -912,6 +976,8 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
     done: list[str] = []
     versions = dict(snap)
     written = {}
+    cleanup_candidates: dict[str, tuple[list[str], str, tuple[int, int] | None]] = {}
+    unresolved: set[str] = set()
     try:
         for op in checked:
             kind, path = op[0], op[1]
@@ -925,11 +991,42 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
             enlist(path, current, after)
             if _raw(path, op_root) != current:
                 raise PbzError("RECOVERY_REQUIRED", "file changed before apply")
-            if kind == "write":
-                write_text(path, op[2], op[3], root=op_root)
-            elif kind == "write_bytes":
-                write_bytes(path, op[2], root=op_root)
+            if kind in ("write", "write_bytes"):
+                ancestors = _commit_ancestors(path, op_root)
+                missing = [(index, parent) for index, parent in enumerate(ancestors)
+                           if _commit_dir_stat(parent) is None]
+                probe_error = None
+                try:
+                    if kind == "write":
+                        write_text(path, op[2], op[3], root=op_root)
+                    else:
+                        write_bytes(path, op[2], root=op_root)
+                finally:
+                    cleanup_root = os.path.abspath(op_root) if missing else ""
+                    identity = None
+                    if missing:
+                        try:
+                            root_info = _commit_dir_stat(cleanup_root)
+                            if root_info is not None:
+                                identity = (root_info.st_dev, root_info.st_ino)
+                        except OSError as error:
+                            probe_error = error
+                    for index, parent in missing:
+                        key = os.path.normcase(parent)
+                        candidate = (ancestors[index:], cleanup_root, identity)
+                        try:
+                            info = _commit_dir_stat(parent)
+                            if (info is not None and stat.S_ISDIR(info.st_mode)
+                                    and getattr(info, "st_reparse_tag", None) not in _LINK_TAGS
+                                    and not _reparse_link(parent)):
+                                cleanup_candidates.setdefault(key, candidate)
+                        except OSError as error:
+                            if probe_error is None:
+                                probe_error = error
+                            cleanup_candidates.setdefault(key, candidate)
+                            unresolved.add(key)
             else:
+                probe_error = None
                 _contained(path, op_root)
                 if os.path.lexists(path):
                     if _reparse_link(path):
@@ -939,6 +1036,9 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
             written[path] = after
             done.append(path)
             mark_applied(path, after)
+            # A successful write must be restorable even if its accounting failed.
+            if probe_error is not None:
+                raise probe_error
     except (OSError, PbzError, UnicodeError) as first:
         from .mirror_txn import mark_applied, mark_intended
         restore_fail = []
@@ -968,11 +1068,20 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
                 mark_applied(path, data)
             except (OSError, PbzError, UnicodeError) as e:
                 restore_fail.append(f"{path}:{type(e).__name__}")
+        file_failures = len(restore_fail)
+        for key in sorted(cleanup_candidates, key=lambda path: path.count(os.sep), reverse=True):
+            chain, cleanup_root, identity = cleanup_candidates[key]
+            try:
+                _commit_remove_dir(chain, cleanup_root, identity, key in unresolved)
+            except Exception as e:
+                restore_fail.append(f"{chain[0]}:directory cleanup failed ({type(e).__name__})")
         if restore_fail:
             if private:
                 raise PbzError("RECOVERY_REQUIRED", "commit rolled back incompletely") from None
+            # Preserve the existing file-only limit without hiding cleanup failures.
+            details = restore_fail if len(restore_fail) > file_failures else restore_fail[:12]
             raise PbzError("RECOVERY_REQUIRED",
-                           "commit rolled back incompletely: " + ", ".join(restore_fail[:12])) from first
+                           "commit rolled back incompletely: " + ", ".join(details)) from first
         if isinstance(first, PbzError):
             raise first
         if private:

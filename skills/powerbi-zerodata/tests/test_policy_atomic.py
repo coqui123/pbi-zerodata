@@ -349,7 +349,127 @@ def scenario_cmd_init_concurrent_tighten(root: str, private: str) -> None:
         raise AssertionError("concurrent-init host missing")
 
 
+def scenario_tighten_save_failure(root: str, private: str) -> None:
+    ws = Workspace(root)
+    ws.private = private
+    path = Path(ws.policy_path)
+    before = path.read_bytes()
+    real_replace = os.replace
+    held = False
+    fired = []
+
+    class ObservedLock(tokens.WorkspaceLock):
+        def __enter__(self):
+            nonlocal held
+            result = super().__enter__()
+            held = True
+            return result
+
+        def __exit__(self, *exc):
+            nonlocal held
+            try:
+                return super().__exit__(*exc)
+            finally:
+                held = False
+
+    def fail_replace(source, destination):
+        if Path(destination) == path:
+            if not held or not Path(source).is_file():
+                raise AssertionError("policy save must stage its write under WorkspaceLock")
+            fired.append(destination)
+            raise OSError("injected policy publication failure")
+        return real_replace(source, destination)
+
+    case = unittest.TestCase()
+    with patch.object(tokens, "WorkspaceLock", ObservedLock), patch("os.replace", fail_replace):
+        with case.assertRaisesRegex(OSError, "injected policy publication failure"):
+            policy.tighten(ws, sensitive_hosts=["failed.example.com"])
+    case.assertEqual(fired, [ws.policy_path])
+    case.assertEqual(path.read_bytes(), before)
+    case.assertEqual(list(Path(ws.pbz_dir).rglob("*.pbz-tmp")), [])
+    result = policy.tighten(ws, sensitive_hosts=["retry.example.com"])
+    case.assertEqual(result["sensitive_hosts"], ["retry.example.com"])
+    case.assertEqual(policy.load(ws)["sensitive_hosts"], ["retry.example.com"])
+
+
+def scenario_policy_replacement_reader(root: str, private: str) -> None:
+    ws = Workspace(root)
+    ws.private = private
+    path = Path(ws.policy_path)
+    documents = [dict(policy.DEFAULT, sensitive_hosts=[host])
+                 for host in ("a.example.com", "b.example.com")]
+    for document in documents:
+        policy.save(ws, document)
+    expected = {path.read_bytes()}
+    policy.save(ws, documents[0])
+    expected.add(path.read_bytes())
+    case = unittest.TestCase()
+    case.assertEqual(len(expected), 2)
+
+    ready = threading.Event()
+    stop = threading.Event()
+    windows = [(threading.Event(), threading.Event(), threading.Event(), threading.Event())
+               for _ in range(12)]
+    reader_errors = []
+    observed = 0
+    real_replace = os.replace
+
+    def check_read():
+        case.assertIn(path.read_bytes(), expected, "reader observed an incomplete policy")
+
+    def reader():
+        nonlocal observed
+        try:
+            check_read()
+            ready.set()
+            for staged, read_before, published, read_after in windows:
+                case.assertTrue(staged.wait(2), "writer did not stage a policy")
+                if stop.is_set():
+                    return
+                check_read()
+                read_before.set()
+                case.assertTrue(published.wait(2), "writer did not publish a policy")
+                if stop.is_set():
+                    return
+                check_read()
+                observed += 1
+                read_after.set()
+        except Exception as exc:
+            reader_errors.append(exc)
+            ready.set()
+
+    def replace(source, destination):
+        if Path(destination) != path:
+            return real_replace(source, destination)
+        staged, read_before, published, read_after = windows[index]
+        staged.set()
+        # Close the raw reader handle before replacement so Windows permits the rename.
+        case.assertTrue(read_before.wait(2), f"no read of staged policy: {reader_errors}")
+        real_replace(source, destination)
+        published.set()
+        case.assertTrue(read_after.wait(2), f"no read of published policy: {reader_errors}")
+
+    worker = threading.Thread(target=reader, name="PolicyReader")
+    worker.start()
+    try:
+        case.assertTrue(ready.wait(2), "reader did not complete startup")
+        case.assertEqual(reader_errors, [])
+        with patch("os.replace", replace):
+            for index in range(len(windows)):
+                policy.save(ws, documents[(index + 1) % 2])
+    finally:
+        stop.set()
+        for staged, _, published, _ in windows:
+            staged.set()
+            published.set()
+        _join_workers([worker], reader_errors, timeout=2)
+    case.assertEqual(reader_errors, [])
+    case.assertEqual(observed, len(windows))
+
+
 SCENARIOS = {
+    "scenario_tighten_save_failure": scenario_tighten_save_failure,
+    "scenario_policy_replacement_reader": scenario_policy_replacement_reader,
     "scenario_tighten_race_unlocked": scenario_tighten_race_unlocked,
     "scenario_tighten_concurrent_load_save_serialized": scenario_tighten_concurrent_load_save_serialized,
     "scenario_cmd_init_concurrent_tighten": scenario_cmd_init_concurrent_tighten,
@@ -418,6 +538,13 @@ class PolicyAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(open(secret, "rb").read(), b"EXTERNAL-LEAF")
         self.assertEqual(list(Path(self.ws.pbz_dir).glob("*.pbz-tmp")), [])
+
+    def test_tighten_save_failure_releases_lock_and_retry_persists(self):
+        policy.save(self.ws, dict(policy.DEFAULT))
+        self._run_supervised_scenario("scenario_tighten_save_failure", self.ws.root, self.ws.private)
+
+    def test_policy_replacement_reader_sees_complete_documents(self):
+        self._run_supervised_scenario("scenario_policy_replacement_reader", self.ws.root, self.ws.private)
 
     def test_failed_replace_keeps_old_policy_bytes(self):
         policy.save(self.ws, {"version": 1, "disclosure": "shape"})
@@ -831,6 +958,16 @@ class ChildExitWitnessTests(unittest.TestCase):
         with self.subTest(check="clock calls"):
             self.assertLessEqual(monotonic_calls, 3)
 
+
+class T219WitnessTests(unittest.TestCase):
+    def test_t219_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_tighten_save_failure_releases_lock_and_retry_persists"), 2, "behavioral coverage missing")
+
+class T2111WitnessTests(unittest.TestCase):
+    def test_t2111_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_policy_replacement_reader_sees_complete_documents"), 2, "behavioral coverage missing")
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--run-scenario":

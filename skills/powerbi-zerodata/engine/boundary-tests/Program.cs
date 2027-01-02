@@ -797,6 +797,51 @@ long Allocated(Action run)
     }
 }
 
+{
+    EngineTrace.Hit? Read(
+        Func<string>? readClass = null, Func<string>? readSubclass = null,
+        Func<long>? readDuration = null, Func<string?>? readObject = null,
+        Func<string?>? readSession = null, Func<string?>? readText = null) =>
+        EngineTrace.ReadHitFields(
+            readClass ?? (() => "QueryEnd"), readSubclass ?? (() => "Subclass"),
+            readDuration ?? (() => 42L), readObject ?? (() => "Object"),
+            readSession ?? (() => "Session"), readText ?? (() => "Text"));
+
+    T ThrowField<T>() => throw new InvalidOperationException("synthetic unreadable field");
+
+    bool Matches(EngineTrace.Hit? hit, string subclass = "Subclass", long duration = 42,
+        string objectName = "Object", string session = "Session", string text = "Text") =>
+        hit is not null && hit.Class == "QueryEnd" && hit.Subclass == subclass &&
+        hit.Duration == duration && hit.ObjectName == objectName &&
+        hit.Session == session && hit.Text == text;
+
+    Check("T34-11 class failure", Read(readClass: ThrowField<string>) is null);
+    Check("T34-11 subclass failure", Matches(Read(readSubclass: ThrowField<string>), subclass: ""));
+    Check("T34-11 object failure", Matches(Read(readObject: ThrowField<string?>), objectName: ""));
+    Check("T34-11 session failure", Matches(Read(readSession: ThrowField<string?>), session: ""));
+    Check("T34-11 text failure", Matches(Read(readText: ThrowField<string?>), text: ""));
+    Check("T34-11 duration failure",
+        Matches(Read(readDuration: ThrowField<long>), duration: EngineTrace.Hit.MissingDuration));
+    Check("T34-11 zero duration", Matches(Read(readDuration: () => 0), duration: 0));
+    Check("T34-11 negative duration clamp", Matches(Read(readDuration: () => -7), duration: 0));
+
+    string longText = new('x', 1_000_001);
+    Check("T34-11 ordinary text clipped",
+        Matches(Read(readText: () => longText), text: longText[..128_000]));
+    Check("T34-11 plan text clipped",
+        Read(readClass: () => "DAXQueryPlan", readText: () => longText)?.Text == longText[..1_000_000]);
+
+    var missingProgress = new EngineTrace.Hit { Class = "ProgressReportEnd" };
+    var zeroProgress = new EngineTrace.Hit { Class = "ProgressReportEnd", Duration = 0 };
+    var missingQuery = Read(readDuration: ThrowField<long>)!;
+    var validQuery = Read()!;
+    var filtered = EngineTrace.FilterCollected(new[] { missingProgress, zeroProgress, missingQuery, validQuery });
+    Check("T34-11 missing progress duration excluded", !filtered.Contains(missingProgress));
+    Check("T34-11 zero progress duration kept", filtered.Contains(zeroProgress));
+    Check("T34-11 other missing duration kept", filtered.Contains(missingQuery));
+    Check("T34-11 valid hit kept", filtered.Contains(validQuery));
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
