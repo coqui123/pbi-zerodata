@@ -6225,7 +6225,7 @@ def test_pkg_t4_04_split2_boundary(tmp: Path) -> None:
         expect(label, False, str(exc))
         return
     expect(label, proc.returncode == 0 and "ALL PASS" in proc.stdout,
-           {"exit": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr})
+           {"exit": proc.returncode, "fails": [l for l in proc.stdout.splitlines() if l.startswith("FAIL")], "stderr": proc.stderr[-400:]})
 
 
 def test_offline(env: Env, tmp: Path) -> None:
