@@ -9,7 +9,7 @@ namespace PbzEngine;
 /// </summary>
 public static class Health
 {
-    const int Ready = 1, NoData = 3, CalculationNeeded = 4, SemanticError = 5, EvaluationError = 6, DependencyError = 7, Incomplete = 8, ForceCalculationNeeded = 10;
+    const int SemanticError = 5, EvaluationError = 6, DependencyError = 7;
 
     static bool IsErrorState(int s) => s is SemanticError or EvaluationError or DependencyError;
 
@@ -23,18 +23,22 @@ public static class Health
     public static JsonObject Run(Req req, Ctx ctx)
     {
         int port = req.Port();
+        bool includeSummary = req.Bool("state_summary") ?? false;
         using var conn = Conn.Open(ctx, port);
         var meta = conn.Meta;
         var scrub = new Scrubber(meta.KnownNames());
-        var tables = meta.UserTables.ToList();
+        var userTables = meta.UserTables.ToList();
 
         var errors = new JsonArray();
-        var unprocessed = new JsonArray();
-        int columns = 0, measures = 0;
-        foreach (var t in tables)
+        var tables = new List<HealthTable>(userTables.Count);
+        foreach (var t in userTables)
         {
-            columns += t.Columns.Count;
-            measures += t.Measures.Count;
+            tables.Add(new HealthTable(
+                t.Name,
+                t.Partitions.Select(p => p.State).ToArray(),
+                t.Columns.Select(c => c.State).ToArray(),
+                t.Measures.Select(m => m.State).ToArray(),
+                t.HierarchyStates.Select(h => h.State).ToArray()));
             foreach (var m in t.Measures.Where(m => IsErrorState(m.State) || !string.IsNullOrWhiteSpace(m.Error)))
             {
                 errors.Add(new JsonObject
@@ -76,10 +80,8 @@ public static class Health
                     ["class"] = ClassOf(h.State, null).ToString(),
                 });
             }
-            if (t.Partitions.Any(p => p.State is NoData or CalculationNeeded or Incomplete or ForceCalculationNeeded))
-                unprocessed.Add(t.Name);
         }
-        var userTableSet = new HashSet<TableMeta>(tables);
+        var userTableSet = new HashSet<TableMeta>(userTables);
         var rels = meta.Relationships.Where(r => r.From == null || r.To == null || (userTableSet.Contains(r.From.Table) && userTableSet.Contains(r.To.Table))).ToList();
         foreach (var r in rels.Where(r => IsErrorState(r.State)))
         {
@@ -92,17 +94,8 @@ public static class Health
             });
         }
 
-        return Ctx.Ok("health", new JsonObject
-        {
-            ["objects"] = new JsonObject
-            {
-                ["tables"] = tables.Count,
-                ["columns"] = columns,
-                ["measures"] = measures,
-                ["relationships"] = rels.Count,
-            },
-            ["errors"] = errors,
-            ["unprocessed_tables"] = unprocessed,
-        });
+        var relStates = rels.Select(r => r.State).ToArray();
+        var body = HealthStates.Report(tables, relStates, errors, includeSummary);
+        return Ctx.Ok("health", body);
     }
 }

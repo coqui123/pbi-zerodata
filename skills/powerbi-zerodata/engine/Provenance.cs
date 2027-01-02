@@ -19,21 +19,15 @@ public static class Provenance
             {
                 any = true;
                 var refreshed = partition.Refreshed;
-                var state = "UNKNOWN";
-                if (refreshed.HasValue && refreshed.Value > DateTime.MinValue)
-                {
-                    var utc = refreshed.Value.Kind == DateTimeKind.Unspecified
-                        ? DateTime.SpecifyKind(refreshed.Value, DateTimeKind.Utc) : refreshed.Value.ToUniversalTime();
-                    var age = now - utc;
-                    state = age < TimeSpan.Zero ? "UNKNOWN" : age.TotalHours <= limit ? "FRESH" : "STALE";
-                }
+                var (state, reason, refreshedUtc) = ProvenanceVerdict.Classify(refreshed, now, limit);
                 stale |= state == "STALE";
                 unknown |= state == "UNKNOWN";
                 records.Add(new JsonObject { ["table"] = table.Name, ["partition"] = partition.Name,
-                    ["refreshed"] = refreshed?.ToString("O"), ["status"] = state });
+                    ["refreshed"] = refreshed?.ToString("O"), ["status"] = state,
+                    ["reason"] = reason, ["refreshed_utc"] = refreshedUtc });
             }
         }
-        var privateDoc = new JsonObject { ["version"] = 1, ["captured"] = now.ToString("O"), ["partitions"] = records };
+        var privateDoc = ProvenanceVerdict.PrivateDocument(now, limit, conn.Meta.DatabaseName, records);
         Vault.WriteProtected(Path.Combine(ctx.RequirePrivateDir(), "refresh-provenance.bin"), privateDoc.ToJsonString());
         var (refresh, coverage) = ProvenanceVerdict.Verdict(any, anyEmptyTable, stale, unknown);
         return Ctx.Ok("provenance", new JsonObject {

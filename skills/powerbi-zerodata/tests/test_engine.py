@@ -8877,7 +8877,8 @@ class CanaryScanTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertFalse(result['completed'])
         self.assertEqual(result['failures'], [
-            {'path': str(Path(tmp).absolute()), 'reason': 'enumeration error'}])
+            {'path': str(Path(tmp).absolute()), 'reason': 'enumeration error',
+             'diagnostic': {'operation': 'enumerate', 'error_type': 'OSError', 'errno': None}}])
 
     def test_derived_comma_grouping_and_boundaries(self):
         import canary_scan

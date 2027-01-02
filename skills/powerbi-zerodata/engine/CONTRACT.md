@@ -151,14 +151,22 @@ Response `{"ok": true, "verb": "connect", "database_id": "<guid>", "compat_level
 "tables": ["DimDate", "..."]}`. Metadata only (TMSCHEMA_TABLES / DBSCHEMA_CATALOGS).
 
 ### `health`
-Request `{"private_dir", "port"}`
-Response:
+Request `{"private_dir": "...", "port": 52341}` may include `"state_summary": true`.
+Default response:
 ```json
 {"ok": true, "verb": "health",
  "objects": {"tables": 12, "columns": 403, "measures": 155, "relationships": 10},
  "errors": [{"kind": "measure", "table": "T", "name": "M", "class": "UNKNOWN_OBJECT", "message": "..."}],
  "unprocessed_tables": ["T2"]}
 ```
+`unprocessed_tables` includes tables with calculation-pending columns or partitions.
+With `"state_summary": true`, the response adds counts by kind and state, for example
+`"state_summary": {"measure": {"READY": 154, "DEPENDENCY_ERROR": 1}}`.
+Kinds are `measure`, `column`, `partition`, `hierarchy`, and `relationship`.
+Only kinds with objects appear. An empty model returns `"state_summary": {}`.
+States are `READY`, `NO_DATA`, `CALCULATION_NEEDED`, `SEMANTIC_ERROR`,
+`EVALUATION_ERROR`, `DEPENDENCY_ERROR`, `INCOMPLETE`, `SYNTAX_ERROR`,
+`FORCE_CALCULATION_NEEDED`, and `STATE_UNKNOWN` for unrecognized states.
 Source: `$SYSTEM.TMSCHEMA_TABLES`, `TMSCHEMA_COLUMNS`, `TMSCHEMA_MEASURES`,
 `TMSCHEMA_RELATIONSHIPS`, `TMSCHEMA_PARTITIONS` (`State`, `ErrorMessage`). Only `TMSCHEMA_*` and
 `DBSCHEMA_CATALOGS` DMVs may ever be queried by any verb, except the fixed-column reads of `deps` (v1.2) and
@@ -169,7 +177,9 @@ Request `{"private_dir", "port", "max_age_hours": 24}`. `max_age_hours` is 1 to 
 Response `{"ok": true, "verb": "provenance", "refresh": "FRESH|STALE|UNKNOWN",
 "source_publication": "UNKNOWN", "coverage": "PARTIAL|COMPLETE",
 "note": "Refresh does not certify source publication. Raw timestamps remain in protected storage."}`.
-Partition refresh times stay in `private_dir\refresh-provenance.bin`. They are never printed.
+The private version 2 document in `private_dir\refresh-provenance.bin` records the applied
+`max_age_hours`, model name (null when unavailable), and per-partition refresh time, status,
+unknown reason, and normalized UTC refresh time. These details are never printed.
 
 ### `tmdl-validate`
 Request `{"private_dir", "folder": "<...>\\X.SemanticModel\\definition"}` (no port).

@@ -946,6 +946,176 @@ long Allocated(Action run)
     Check("E11-5 default budget capture stays complete", normalHits.Count == 101 && !normalIncomplete);
 }
 
+// PKG-T4-05 E14-5: Indexed StrList errors and request accessor controls.
+{
+    void CheckBadRequest(string name, Action read, string expected)
+    {
+        string? actual = null;
+        try { read(); }
+        catch (BadRequestException ex) { actual = ex.Message; }
+        Check(name, actual == expected, $"got {actual ?? "accepted"}, expected {expected}");
+    }
+
+    CheckBadRequest("E14-5 StrList rejects a number at index 2",
+        () => J.StrList(Req.Parse("""{"names":["a","b",3]}""").Obj, "names"), "names[2] must be a string");
+    CheckBadRequest("E14-5 StrList rejects a number at index 0",
+        () => J.StrList(Req.Parse("""{"names":[3]}""").Obj, "names"), "names[0] must be a string");
+    CheckBadRequest("E14-5 StrList rejects a top-level number",
+        () => J.StrList(Req.Parse("""{"names":3}""").Obj, "names"), "names must be an array");
+    Check("E14-5 StrList returns both strings in order",
+        J.StrList(Req.Parse("""{"names":["a","b"]}""").Obj, "names")?.SequenceEqual(new[] { "a", "b" }) == true);
+    Check("E14-5 StrList accepts a single string",
+        J.StrList(Req.Parse("""{"names":"a"}""").Obj, "names")?.SequenceEqual(new[] { "a" }) == true);
+    Check("E14-5 StrList returns null for an absent field",
+        J.StrList(Req.Parse("{}").Obj, "names") == null);
+
+    CheckBadRequest("E14-5 Req.Bool rejects a string",
+        () => Req.Parse("""{"state_summary":"yes"}""").Bool("state_summary"), "state_summary must be a boolean");
+    Check("E14-5 Req.Bool returns true",
+        Req.Parse("""{"state_summary":true}""").Bool("state_summary") == true);
+    Check("E14-5 Req.Bool returns null for an absent field",
+        Req.Parse("{}").Bool("state_summary") == null);
+}
+
+// PKG-T4-05 E10-4: Classify provenance timestamps at the freshness boundary.
+{
+    var nowUtc = new DateTime(2027, 1, 2, 12, 0, 0, DateTimeKind.Utc);
+    const int limitHours = 24;
+
+    void CheckVerdict(string name, DateTime? refreshed, string expectedState, string? expectedReason, DateTime? expectedUtc)
+    {
+        var verdict = ProvenanceVerdict.Classify(refreshed, nowUtc, limitHours);
+        Check(name, verdict.State == expectedState && verdict.Reason == expectedReason
+            && verdict.RefreshedUtc == expectedUtc?.ToString("O", CultureInfo.InvariantCulture));
+    }
+
+    CheckVerdict("E10-4 absent timestamp", null, "UNKNOWN", "MISSING_TIMESTAMP", null);
+    CheckVerdict("E10-4 minimum timestamp", DateTime.MinValue, "UNKNOWN", "MIN_VALUE_TIMESTAMP", null);
+
+    var future = nowUtc.AddHours(1);
+    CheckVerdict("E10-4 future timestamp", future, "UNKNOWN", "FUTURE_TIMESTAMP", future);
+
+    var atLimit = nowUtc.AddHours(-limitHours);
+    CheckVerdict("E10-4 timestamp at the freshness limit", atLimit, "FRESH", null, atLimit);
+    var pastLimit = atLimit.AddSeconds(-1);
+    CheckVerdict("E10-4 timestamp one second past the freshness limit", pastLimit, "STALE", null, pastLimit);
+
+    var recentUtc = nowUtc.AddHours(-1);
+    CheckVerdict("E10-4 unspecified timestamp is interpreted as UTC",
+        DateTime.SpecifyKind(recentUtc, DateTimeKind.Unspecified), "FRESH", null, recentUtc);
+    Check("E10-4 local timestamp is fresh (characterization)",
+        ProvenanceVerdict.Classify(recentUtc.ToLocalTime(), nowUtc, limitHours).State == "FRESH");
+
+    bool rejectedUnspecifiedNow = false;
+    try { ProvenanceVerdict.Classify(recentUtc, DateTime.SpecifyKind(nowUtc, DateTimeKind.Unspecified), limitHours); }
+    catch (ArgumentException) { rejectedUnspecifiedNow = true; }
+    Check("E10-4 rejects an unspecified clock kind", rejectedUnspecifiedNow);
+}
+
+// PKG-T4-05 E10-3: Private provenance document shape and model normalization.
+{
+    var capturedUtc = new DateTime(2027, 1, 2, 12, 0, 0, DateTimeKind.Utc);
+    var records = new JsonArray(new JsonObject { ["partition"] = "SyntheticPartition" });
+    var expectedRecords = records.DeepClone();
+    JsonObject doc = ProvenanceVerdict.PrivateDocument(capturedUtc, 24, "SyntheticModel", records);
+
+    Check("E10-3 document has exactly the expected keys",
+        new HashSet<string>(doc.Select(field => field.Key), StringComparer.Ordinal)
+            .SetEquals(new[] { "version", "captured", "max_age_hours", "model", "partitions" }));
+    Check("E10-3 document version is 2", doc["version"]?.GetValue<int>() == 2);
+    Check("E10-3 document capture time uses round-trip UTC format",
+        doc["captured"]?.GetValue<string>() == "2027-01-02T12:00:00.0000000Z");
+    Check("E10-3 document maximum age is 24 hours", doc["max_age_hours"]?.GetValue<int>() == 24);
+    Check("E10-3 document preserves the model name", doc["model"]?.GetValue<string>() == "SyntheticModel");
+    Check("E10-3 document preserves the partition records", JsonNode.DeepEquals(doc["partitions"], expectedRecords));
+
+    foreach (var (label, modelName) in new (string, string?)[] { ("null", null), ("whitespace", "  "), ("empty", "") })
+    {
+        var unnamed = ProvenanceVerdict.PrivateDocument(capturedUtc, 24, modelName, (JsonArray)expectedRecords.DeepClone());
+        Check($"E10-3 {label} model name yields an explicit null", unnamed.ContainsKey("model") && unnamed["model"] is null);
+    }
+}
+
+// PKG-T4-05 E13-6: Health state names, pending states, and report shape.
+{
+    foreach (int state in new[] { 3, 4, 8, 10 })
+        Check($"E13-6 state {state} is pending", HealthStates.IsPending(state));
+    foreach (int state in new[] { 1, 5, 6, 7, 9, 0, 42 })
+        Check($"E13-6 state {state} is not pending", !HealthStates.IsPending(state));
+
+    foreach (var (state, expected) in new[]
+    {
+        (1, "READY"),
+        (3, "NO_DATA"),
+        (4, "CALCULATION_NEEDED"),
+        (5, "SEMANTIC_ERROR"),
+        (6, "EVALUATION_ERROR"),
+        (7, "DEPENDENCY_ERROR"),
+        (8, "INCOMPLETE"),
+        (9, "SYNTAX_ERROR"),
+        (10, "FORCE_CALCULATION_NEEDED"),
+        (42, "STATE_UNKNOWN"),
+        (-1, "STATE_UNKNOWN"),
+    })
+        Check($"E13-6 state {state} is named {expected}", HealthStates.StateName(state) == expected);
+
+    HealthTable[] tables =
+    [
+        new("A", [1], [4], [1], []),
+        new("B", [3, 8], [1], [5], [1]),
+        new("C", [1], [1, 5], [], []),
+    ];
+    int[] relationships = [1, 7];
+    var errors = new JsonArray();
+    var report = HealthStates.Report(tables, relationships, errors, includeSummary: false);
+    Check("E13-6 lists column-only and partition-pending tables once",
+        JsonNode.DeepEquals(report["unprocessed_tables"], new JsonArray("A", "B")));
+    Check("E13-6 reports object counts", JsonNode.DeepEquals(report["objects"], new JsonObject
+    {
+        ["tables"] = 3,
+        ["columns"] = 4,
+        ["measures"] = 2,
+        ["relationships"] = 2,
+    }));
+    Check("E13-6 passes through errors", ReferenceEquals(report["errors"], errors));
+    Check("E13-6 omits state_summary when disabled", !report.ContainsKey("state_summary"));
+
+    var ordered = HealthStates.Report(
+        [new HealthTable("Z", [1], [4], [], []), new HealthTable("Y", [3], [1], [], [])],
+        [], new JsonArray(), includeSummary: false);
+    Check("E13-6 preserves input table order",
+        JsonNode.DeepEquals(ordered["unprocessed_tables"], new JsonArray("Z", "Y")));
+
+}
+
+// PKG-T4-05 E13-7: Opt-in health state counts and serialized kind order.
+{
+    var report = HealthStates.Report(
+        [new("A", [1, 3], [4, 4, 42], [1, 5], [9]), new("B", [], [1], [], [])],
+        [1, 7, -1], new JsonArray(), includeSummary: true);
+    var expected = JsonNode.Parse("""
+        {
+          "measure": {"READY": 1, "SEMANTIC_ERROR": 1},
+          "column": {"CALCULATION_NEEDED": 2, "STATE_UNKNOWN": 1, "READY": 1},
+          "partition": {"READY": 1, "NO_DATA": 1},
+          "hierarchy": {"SYNTAX_ERROR": 1},
+          "relationship": {"READY": 1, "DEPENDENCY_ERROR": 1, "STATE_UNKNOWN": 1}
+        }
+        """);
+    Check("E13-7 reports exact state_summary counts",
+        JsonNode.DeepEquals(report["state_summary"], expected));
+
+    var serialized = JsonNode.Parse(report.ToJsonString());
+    Check("E13-7 serializes state_summary kinds in order",
+        serialized?["state_summary"] is JsonObject summary &&
+        summary.Select(entry => entry.Key).SequenceEqual(
+            new[] { "measure", "column", "partition", "hierarchy", "relationship" }));
+
+    var empty = HealthStates.Report([], [], new JsonArray(), includeSummary: true);
+    Check("E13-7 reports an empty state_summary for an empty model",
+        empty["state_summary"] is JsonObject { Count: 0 });
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 

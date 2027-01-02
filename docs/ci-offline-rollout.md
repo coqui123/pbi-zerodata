@@ -52,7 +52,17 @@ equal. `offline_skips.json` starts empty and fails closed. Any existing Windows
 skip allowance needs independent baseline evidence and review; agreeing new skips
 on both paths are rejected.
 
-Collect completed-run metrics with:
+Collect completed-run metrics with structured billing evidence:
+
+```sh
+python tests/ci_hosted_metrics.py OWNER/REPO RUN_ID --observed-billed-minutes MINUTES \
+  --billing-source SOURCE --billing-observed-at TIMESTAMP_WITH_TIMEZONE \
+  --billing-run-id RUN_ID --billing-attempt ATTEMPT
+```
+
+Supply all four billing flags together. The output sets
+`billing_evidence.verification` to `supplied_not_independently_verified`.
+The legacy bare form sets it to `legacy_supplied_unverified`.
 
 ```sh
 python tests/ci_hosted_metrics.py OWNER/REPO RUN_ID --observed-billed-minutes MINUTES

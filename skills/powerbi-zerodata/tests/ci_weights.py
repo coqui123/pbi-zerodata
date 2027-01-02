@@ -3,7 +3,7 @@
 Only sharded offline-shadow reports form the timing basis, never serial runs.
 """
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import copy
 import json
 from pathlib import Path
@@ -11,6 +11,10 @@ from statistics import median
 import sys
 
 from ci_manifest import finite_number, validate_suites_doc
+
+
+MIN_SAMPLES = 3
+_EXCLUSION_REASONS = ('source_attributed', 'unlaunched', 'unsuccessful')
 
 
 def load_reports(paths):
@@ -61,7 +65,7 @@ def _validate_report(index, report):
     return report
 
 
-def _samples(reports):
+def _samples(reports, excluded=None):
     reports = [_validate_report(index, report)
                for index, report in enumerate(reports)]
     for report in reports:
@@ -84,35 +88,42 @@ def _samples(reports):
         seen_reports.add(key)
     samples = defaultdict(list)
     observed = set()
-    for index, report in enumerate(reports):
+    for report in reports:
         run_key = (report['run']['id'], report['run'].get('attempt'))
         for entry in report['executed']:
-            if (entry.get('launched', False) and entry.get('exit_code') == 0
-                    and 'source' not in entry):
-                if 'id' not in entry:
-                    raise ValueError(
-                        f"report {index}: missing field 'id' in executed row "
-                        f'for run {run_key[0]!r} attempt {run_key[1]!r}')
-                # R04-1: seconds must be finite, non-bool and >= 0 (zero is
-                # a legitimate fast suite; the 0.1 floor is only a floor).
-                seconds = entry.get('seconds')
-                if 'seconds' not in entry or not finite_number(seconds) \
-                        or seconds < 0:
-                    raise ValueError(
-                        f'invalid seconds for run {run_key[0]!r} attempt '
-                        f'{run_key[1]!r} suite {entry["id"]!r}: '
-                        f'{seconds!r} (seconds must be a finite number '
-                        'greater than or equal to zero)')
-                if (run_key, entry['id']) in observed:
-                    raise ValueError(f"duplicate eligible row for {entry['id']} in run {run_key[0]} attempt {run_key[1]}")
-                observed.add((run_key, entry['id']))
-                samples[entry['id']].append(seconds)
+            if not entry.get('launched', False):
+                reason = 'unlaunched'
+            elif entry.get('exit_code') != 0:
+                reason = 'unsuccessful'
+            elif 'source' in entry:
+                reason = 'source_attributed'
+            else:
+                reason = None
+            if reason is not None:
+                if excluded is not None:
+                    excluded[entry['id']][reason] += 1
+                continue
+            # R04-1: seconds must be finite, non-bool and >= 0 (zero is
+            # a legitimate fast suite; the 0.1 floor is only a floor).
+            seconds = entry.get('seconds')
+            if 'seconds' not in entry or not finite_number(seconds) \
+                    or seconds < 0:
+                raise ValueError(
+                    f'invalid seconds for run {run_key[0]!r} attempt '
+                    f'{run_key[1]!r} suite {entry["id"]!r}: '
+                    f'{seconds!r} (seconds must be a finite number '
+                    'greater than or equal to zero)')
+            if (run_key, entry['id']) in observed:
+                raise ValueError(f"duplicate eligible row for {entry['id']} in run {run_key[0]} attempt {run_key[1]}")
+            observed.add((run_key, entry['id']))
+            samples[entry['id']].append(seconds)
     return samples
 
 
 def _weights(samples):
     return {name: round(max(0.1, median(values)), 1)
-            for name, values in sorted(samples.items()) if len(values) >= 3}
+            for name, values in sorted(samples.items())
+            if len(values) >= MIN_SAMPLES}
 
 
 def _counts(samples):
@@ -127,6 +138,35 @@ def compute_weights(reports):
 def sample_counts(reports):
     """Return eligible sample counts with the same shard-context validation."""
     return _counts(_samples(reports))
+
+
+def _exclusion_report(counts, excluded, suite_ids):
+    totals = dict.fromkeys(_EXCLUSION_REASONS, 0)
+    suite_status = {}
+    for name in sorted(set(suite_ids) | counts.keys() | excluded.keys()):
+        count = counts.get(name, 0)
+        suite_exclusions = excluded.get(name, {})
+        reasons = {reason: suite_exclusions.get(reason, 0)
+                   for reason in _EXCLUSION_REASONS}
+        for reason, value in reasons.items():
+            totals[reason] += value
+        if count >= MIN_SAMPLES:
+            status = 'measured'
+        elif count:
+            status = 'insufficient_eligible_samples'
+        elif suite_exclusions:
+            status = 'ineligible_observations'
+        else:
+            status = 'no_observations'
+        suite_status[name] = dict(status=status, eligible_samples=count, excluded=reasons)
+    return dict(excluded_by_reason=totals, suite_status=suite_status)
+
+
+def exclusion_report(reports, suite_ids):
+    """Return exclusion counts and measurement status for each suite."""
+    excluded = defaultdict(Counter)
+    samples = _samples(reports, excluded)
+    return _exclusion_report(_counts(samples), excluded, suite_ids)
 
 
 def apply_weights(entries, weights):
@@ -144,7 +184,8 @@ def main():
     args = parser.parse_args()
     try:
         reports = load_reports(args.reports)
-        samples = _samples(reports)
+        excluded = defaultdict(Counter)
+        samples = _samples(reports, excluded)
         weights = _weights(samples)
         counts = _counts(samples)
         suites_path = Path(__file__).with_name('offline_suites.json')
@@ -161,7 +202,8 @@ def main():
             sha=reports[0]['sha'], identity=reports[0]['identity'], sample_counts=counts,
             excluded_rows=sum(len(report['executed']) for report in reports) - sum(counts.values()),
             low_sample_suites=[name for name, count in counts.items() if 3 <= count < 5],
-            fallback_suites=sorted(entry['id'] for entry in entries if entry['id'] not in weights))
+            fallback_suites=sorted(entry['id'] for entry in entries if entry['id'] not in weights),
+            **_exclusion_report(counts, excluded, (entry['id'] for entry in entries)))
     except ValueError as error:
         # R04-3: failures go to stderr with a nonzero exit; stdout carries
         # success JSON only.

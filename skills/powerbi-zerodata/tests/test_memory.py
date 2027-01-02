@@ -303,7 +303,7 @@ def test_offline(tmp: Path) -> None:
 
     col_items = [n for n in _all_schemas(SCHEMA["$defs"])
                  if isinstance(n, dict) and isinstance(n.get("properties"), dict)
-                 and "column" in n["properties"]]
+                 and {"column", "type"} <= n["properties"].keys()]
     expect("schema (class): the column-item sweep reaches the index and probe items",
            len(col_items) == 2, [sorted(n["properties"]) for n in col_items])
     expect("schema (class): no column item permits a calendar-year field",
