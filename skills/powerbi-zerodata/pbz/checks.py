@@ -863,6 +863,8 @@ def probe(ws, project, table: str, columns: list[str] | None) -> dict:
         raise PbzError("NOT_FOUND", "table not found in mirror")
     known = [c.name for c in matched.columns.values()] if matched is not None else []
     req["columns"] = columns or known
+    if matched is not None:
+        req["table"] = matched.name
     res = engine_call("probe", req, timeout=300)
     if not res.get("ok"):
         raise PbzError(_class_of(res.get("class"), _PY_CLASS) or "ENGINE_UNAVAILABLE")

@@ -75,6 +75,41 @@ class RecipeRollbackTests(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             return f.read()
 
+    def _assert_mutating_recipe_persists(self, via_cli):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        spec = _spec([
+            {"verb": "set", "args": ["[Keep]", "displayFolder=KPIs"]},
+            {"verb": "set", "args": ["[Keep]", "formatString=0.00"]},
+        ])
+        if via_cli:
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = cli.main(["--workspace", ws.root, "--project", project.name, "recipe", "run", spec])
+            self.assertEqual(code, 0)
+            out = json.loads(stdout.getvalue())
+        else:
+            out = recipes.run(ws, project, spec)
+
+        self.assertEqual(out["result"], "APPLIED")
+        after = _bytes(ws.mirror)
+        definition = os.path.join(project.mirror_model, "definition")
+        sales = os.path.relpath(os.path.join(definition, "tables", "Sales.tmdl"), ws.mirror)
+        database = os.path.relpath(os.path.join(definition, "database.tmdl"), ws.mirror)
+        self.assertIn(b"\t\tdisplayFolder: KPIs", after[sales])
+        self.assertIn(b"\t\tformatString: 0.00", after[sales])
+        self.assertEqual(after[database], before[database])
+        changed = {path.replace(os.sep, "/") for path in before.keys() | after.keys()
+                   if before.get(path) != after.get(path)}
+        self.assertEqual(changed, {sales.replace(os.sep, "/")})
+        self.assertCountEqual(out["files_changed"], changed)
+
+    def test_mutating_recipe_persists(self):
+        self._assert_mutating_recipe_persists(via_cli=False)
+
+    def test_cli_mutating_recipe_persists(self):
+        self._assert_mutating_recipe_persists(via_cli=True)
+
     def test_dry_run_restores(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)

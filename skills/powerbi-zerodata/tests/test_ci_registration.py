@@ -30914,6 +30914,82 @@ class EquivalenceT317WitnessTests(unittest.TestCase):
 
 
 
+class OfflineShadowSummaryTests(unittest.TestCase):
+    def _summary_step(self):
+        path = Path(__file__).resolve().parents[3] / '.github/workflows/offline-shadow.yml'
+        text = path.read_text(encoding='utf-8')
+        aggregate = next(body for header, body in _workflow_blocks(text.splitlines(), r'^  \S')
+                         if header == '  aggregate:')
+        steps = list(_workflow_blocks(aggregate, r'^      - '))
+        self.assertEqual(steps[-1][0], '      - name: Write shadow summary')
+        return steps, steps[-1][1]
+
+    def _script(self, body):
+        start = body.index("          python - <<'PYTHON'") + 1
+        end = body.index('          PYTHON', start)
+        self.assertEqual(end, len(body) - 1)
+        return dedent('\n'.join(body[start:end])) + '\n'
+
+    def test_final_step_uses_environment_only_and_cannot_fail_job(self):
+        steps, body = self._summary_step()
+        self.assertEqual(body[:body.index('        run: |')], [
+            '        if: always()',
+            '        continue-on-error: true',
+            '        shell: bash',
+            '        env:',
+            '          SHADOW_MODE: ${{ inputs.mode }}',
+            '          REFERENCE_RESULT: ${{ needs.reference.result }}',
+            '          SHARD_RESULT: ${{ needs.shard.result }}',
+            '          SERIAL_EQUIVALENCE: ${{ steps.equivalence_serial.outcome }}',
+            '          SHARDED_EQUIVALENCE: ${{ steps.equivalence_sharded.outcome }}',
+        ])
+        self.assertNotIn('${{', self._script(body))
+        for mode in ('serial', 'sharded'):
+            step = next(lines for header, lines in steps
+                        if header == f'      - name: Equivalence check ({mode})')
+            self.assertIn(f'        id: equivalence_{mode}', step)
+            self.assertIn(f"        if: inputs.mode == '{mode}'", step)
+
+    def test_inline_summary_with_serial_and_sharded_evidence(self):
+        _, body = self._summary_step()
+        for mode, report, reference, shard, serial_eq, shard_eq, expected in (
+            ('serial', 'reference/serial.json', 'success', 'skipped', 'success', 'skipped',
+             ['| serial | 3.75 s |']),
+            ('sharded', 'shard-0/shard-0.json', 'skipped', 'failure', 'skipped', 'failure',
+             ['| shard-0 | 3.75 s |', '| shard-1 | Unavailable |']),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                evidence = root / 'evidence' / report
+                evidence.parent.mkdir(parents=True)
+                evidence.write_text(json.dumps({'executed': [{'seconds': 1.25}, {'seconds': 2.5}]}),
+                                    encoding='utf-8')
+                if mode == 'sharded':
+                    missing_seconds = root / 'evidence' / 'shard-1' / 'shard-1.json'
+                    missing_seconds.parent.mkdir()
+                    missing_seconds.write_text(json.dumps({'executed': [{}]}), encoding='utf-8')
+                summary = root / 'summary.md'
+                summary.write_text('Previous summary\n', encoding='utf-8')
+                env = dict(os.environ, SHADOW_MODE=mode, REFERENCE_RESULT=reference,
+                           SHARD_RESULT=shard, SERIAL_EQUIVALENCE=serial_eq,
+                           SHARDED_EQUIVALENCE=shard_eq, GITHUB_STEP_SUMMARY=str(summary))
+                result = subprocess.run([sys.executable, '-'], input=self._script(body), cwd=root,
+                                        env=env, text=True, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(summary.read_text(encoding='utf-8').splitlines(), [
+                    'Previous summary',
+                    f'## Offline shadow ({mode})',
+                    '',
+                    f'- Reference job: {reference}',
+                    f'- Shard job: {shard}',
+                    f'- Equivalence: {serial_eq if mode == "serial" else shard_eq}',
+                    '',
+                    '| Evidence | Sum of suite durations |',
+                    '| --- | ---: |',
+                    *expected,
+                ])
+
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')

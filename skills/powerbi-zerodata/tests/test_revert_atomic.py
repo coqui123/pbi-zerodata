@@ -76,8 +76,10 @@ class RevertAtomicTests(unittest.TestCase):
         private = file_map(self.ws.private)
         for obj in (None, "measure Sales[Total Sales]"):
             with self.subTest(obj=obj):
-                with self.assertRaises(common.PbzError) as caught:
-                    mirror.revert(self.ws, self.project, obj=obj)
+                with patch.object(mirror, "commit_bytes", wraps=mirror.commit_bytes) as commit:
+                    with self.assertRaises(common.PbzError) as caught:
+                        mirror.revert(self.ws, self.project, obj=obj)
+                commit.assert_not_called()
                 self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
                 self.assertEqual(caught.exception.detail, self.project.name)
                 self.assertEqual(file_map(self.ws.mirror), before)
@@ -108,13 +110,16 @@ class RevertAtomicTests(unittest.TestCase):
                                              owner_lock=b"concurrent owner")
 
     def test_whole_file_result_control(self):
-        result = mirror.revert(self.ws, self.project)
+        with patch.object(mirror, "commit_bytes", wraps=mirror.commit_bytes) as commit:
+            result = mirror.revert(self.ws, self.project)
         files = sorted(os.path.relpath(p, self.ws.mirror).replace("\\", "/") for p in self.paths)
         self.assertEqual(result, {"verb": "revert", "project": self.project.name,
                                   "files": files, "result": "REVERTED"})
         self.assertEqual(file_map(self.ws.mirror), self.baseline,
                          "T23-5 revert postcondition: restored bytes differ "
                          "from the pre-edit baseline")
+        self.assertEqual(commit.call_count, 1)
+        self.assertEqual(len(commit.call_args.args[0]), len(self.paths))
         self.assertEqual(mirror.revert(self.ws, self.project),
                          {"verb": "revert", "project": self.project.name,
                           "files": [], "result": "NOTHING_TO_REVERT"})
