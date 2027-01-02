@@ -235,6 +235,18 @@ public static class ValueIndex
                         if (wordCapped) entry["word_capped"] = true;
                     }
                 }
+                else if (c.IsNumeric && IsIdColumn(c.Name))
+                {
+                    int fetchCap = valueCap + 1;
+                    string query = DistinctQuery(c, fetchCap, capCanBind: true) + " ORDER BY " + c.Ref + " ASC";
+                    var values = conn.Rows(query, fetchCap);
+                    var hmacs = new SortedSet<string>(StringComparer.Ordinal);
+                    foreach (var row in values.Take(valueCap))
+                        if (TryCanonicalNumericId(row[0], c.DataType, out string id))
+                            hmacs.Add(vault.Hmac(id));
+                    entry["hmacs"] = ToArr(hmacs);
+                    if (values.Count > valueCap) entry["capped"] = true;
+                }
                 if (!ctx.Strict && s != null)
                 {
                     if (c.IsText) o["card_bucket"] = Buckets.Count(s.Distinct);
@@ -261,6 +273,44 @@ public static class ValueIndex
         });
 
         return Ctx.Ok("index", new JsonObject { ["tables"] = outTables });
+    }
+
+    static readonly Regex IdTokenBoundary = new(
+        @"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+        RegexOptions.CultureInvariant);
+    static readonly Regex TrailingNo = new(
+        @"(?:^|[\s\u001c-\u001f_.#-])[Nn][Oo]\.?$", RegexOptions.CultureInvariant);
+
+    internal static bool IsIdColumn(string name) =>
+        IdTokenBoundary.Split(name).Any(token => token.ToLowerInvariant() is
+            "id" or "ids" or "number" or "num" or "code" or "key" or "guid" or "ssn")
+        || TrailingNo.IsMatch(name);
+
+    internal static bool TryCanonicalNumericId(object? value, int dataType, out string id)
+    {
+        const long exactLimit = 1L << 53;
+        id = "";
+        if (value is double floating)
+        {
+            // Test the binary value before any conversion to an exact numeric type.
+            if (!(floating >= 0 && floating <= exactLimit - 1 && floating == Math.Truncate(floating)))
+                return false;
+            id = ((long)floating).ToString(CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        decimal exact;
+        switch (value)
+        {
+            case long whole: exact = whole; break;
+            case int integer: exact = integer; break;
+            case decimal currency: exact = currency; break;
+            default: return false;
+        }
+        long limit = dataType == 8 ? exactLimit - 1 : exactLimit;
+        if (exact < 0 || exact > limit || exact != decimal.Truncate(exact)) return false;
+        id = ((long)exact).ToString(CultureInfo.InvariantCulture);
+        return true;
     }
 
     internal static string DistinctQuery(ColumnMeta c, int cap, bool capCanBind)
