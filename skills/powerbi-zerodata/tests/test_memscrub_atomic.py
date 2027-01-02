@@ -368,6 +368,8 @@ class MemscrubAtomicTests(unittest.TestCase):
             # Rollback removed the commit-created empty backup directories.
             _assert_snapshot(self, snapshot, *roots)
             backup_dir = spy.fd_writes[0].parent
+            self.assertEqual(backup_dir.parent, backup)
+            self.assertTrue(backup_dir.name)
             spy.assert_writes(self, backup_dir, self.notes, backup_dir, self.notes)
         self.assertTrue(calls["failed"], "the injected write fault never fired")
         self.assertEqual(calls["failed"][0], calls["attempted"][1])
