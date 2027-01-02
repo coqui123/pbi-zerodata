@@ -122,10 +122,21 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
     walk = os.walk if walk is None else walk
     result = {'completed': True, 'files': 0, 'failures': []}
 
-    def fail(path, reason):
+    def fail(path, reason, error=None, operation=None):
         if reason in ('missing root', 'enumeration error', 'read error', 'resolution error'):
             result['completed'] = False
-        result['failures'].append({'path': str(path), 'reason': reason})
+        entry = {'path': str(path), 'reason': reason}
+        if error is not None:
+            diagnostic = {
+                'operation': operation,
+                'error_type': type(error).__name__,
+                'errno': getattr(error, 'errno', None),
+            }
+            winerror = getattr(error, 'winerror', None)
+            if winerror is not None:
+                diagnostic['winerror'] = winerror
+            entry['diagnostic'] = diagnostic
+        result['failures'].append(entry)
 
     def resolved_form(path):
         absolute = Path(path).absolute()
@@ -177,14 +188,14 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
     for entry, absolute in zip(excluded, excluded_absolute):
         try:
             excluded_resolved.append(Path(entry).resolve(strict=True))
-        except FileNotFoundError:
+        except FileNotFoundError as e:
             if any(resolved_within(s, absolute) for s in supplied_roots):
                 continue
-            fail(entry, 'resolution error')
+            fail(entry, 'resolution error', e, 'resolve')
             result['ok'] = False
             return result
-        except (OSError, RuntimeError):
-            fail(entry, 'resolution error')
+        except (OSError, RuntimeError) as e:
+            fail(entry, 'resolution error', e, 'resolve')
             result['ok'] = False
             return result
 
@@ -205,8 +216,8 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
                 continue
             fail(supplied, 'missing root')
             continue
-        except (OSError, RuntimeError):
-            fail(supplied, 'resolution error')
+        except (OSError, RuntimeError) as e:
+            fail(supplied, 'resolution error', e, 'resolve')
             continue
         if not supplied.is_dir():
             fail(supplied, 'missing root')
@@ -220,7 +231,8 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
         try:
             for directory, dirs, files in walk(
                     supplied,
-                    onerror=lambda e: fail(e.filename or supplied, 'enumeration error')):
+                    onerror=lambda e: fail(
+                        e.filename or supplied, 'enumeration error', e, 'enumerate')):
                 base = Path(directory)
                 kept = []
                 for name in dirs:
@@ -244,10 +256,10 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
                         texts = (data.decode('latin-1'), data.decode('utf-16-le', 'ignore'))
                         if any(p.search(t) for p in patterns for t in texts):
                             fail(path, 'canary')
-                    except OSError:
-                        fail(path, 'read error')
+                    except OSError as e:
+                        fail(path, 'read error', e, 'read')
         except OSError as error:
-            fail(error.filename or supplied, 'enumeration error')
+            fail(error.filename or supplied, 'enumeration error', error, 'enumerate')
     result['ok'] = not result['failures']
     return result
 
