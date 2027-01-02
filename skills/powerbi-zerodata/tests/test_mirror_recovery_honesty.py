@@ -546,7 +546,9 @@ class RecoveryHonestyTests(unittest.TestCase):
             with open(quarantines[0], "rb") as handle:
                 self.assertEqual(handle.read(), after)
         else:
-            self.assertEqual(remaining, [])
+            self.assertEqual(remaining, quarantines)
+            with open(quarantines[0], "rb") as handle:
+                self.assertEqual(handle.read(), after)
 
     def test_editor_before_restore_rename_replace_requires_recovery(self):
         self._restore_with_editor_at_rename(b"before bytes", after_rename=False)
