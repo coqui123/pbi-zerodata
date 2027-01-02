@@ -68,6 +68,73 @@ class PreviewTests(unittest.TestCase):
     def codes(self, result):
         return {f['code'] for f in result['findings']}
 
+    def assert_layout(self, result, gate, findings):
+        expected = [{'page': 'p1', **finding} for finding in findings]
+        self.assertEqual(self.codes(result), {finding['code'] for finding in expected})
+        self.assertEqual(result['findings'], expected)
+        self.assertEqual(result['gate'], gate)
+
+    # PKG-T4-04 T51-11
+    def test_clean_and_warning_only_layouts_pass(self):
+        box = [100, 20, 200, 100]
+        self.visual('v', 'card', box)
+        self.assert_layout(preview.run(self.ws, self.project), 'PASS', [])
+        self.visual('v', 'denebFAKE', box)
+        self.assert_layout(preview.run(self.ws, self.project), 'PASS', [
+            {'code': 'CUSTOM_VISUAL_RENDER_UNSUPPORTED', 'severity': 'warning', 'visual': 'v'},
+        ])
+
+    # PKG-T4-04 T51-11
+    def test_canvas_and_zero_size_boundaries(self):
+        for box, gate, code in (
+            ([0, 0, 400, 240], 'PASS', None),
+            ([0, 0, 400.01, 240], 'FAIL', 'OFF_CANVAS'),
+            ([10, 10, 0, 10], 'FAIL', 'ZERO_SIZE'),
+            ([10, 10, 0.01, 10], 'PASS', None),
+        ):
+            with self.subTest(box=box):
+                self.visual('v', 'card', box)
+                findings = [{'code': code, 'severity': 'error', 'visual': 'v'}] if code else []
+                self.assert_layout(preview.run(self.ws, self.project), gate, findings)
+
+    # PKG-T4-04 T51-11
+    def test_assigned_region_boundaries(self):
+        spec = {'regions': {'body': [50, 0, 300, 240]}, 'assignments': {'v': 'body'}}
+        outline = {'code': 'OUTLINE_NEAR_REGION_EDGE', 'severity': 'warning',
+                   'visual': 'v', 'region': 'body'}
+        outside = {'code': 'OUTSIDE_REGION', 'severity': 'error', 'visual': 'v', 'region': 'body'}
+        for box, gate, findings in (
+            ([50.5, 0.5, 299, 239], 'PASS', []),
+            ([50, 0, 300, 240], 'PASS', [outline]),
+            ([50, 0, 300.01, 240], 'FAIL', [outside, outline]),
+        ):
+            with self.subTest(box=box):
+                self.visual('v', 'card', box)
+                self.assert_layout(preview.run(self.ws, self.project, spec=spec), gate, findings)
+
+    # PKG-T4-04 T51-11
+    def test_overlap_area_boundary(self):
+        self.visual('a', 'card', [0, 0, 10, 2])
+        self.visual('b', 'card', [8, 0, 10, 2])
+        self.assert_layout(preview.run(self.ws, self.project), 'PASS', [])
+        self.visual('b', 'card', [7.5, 0, 10, 2])
+        self.assert_layout(preview.run(self.ws, self.project), 'FAIL', [
+            {'code': 'UNDECLARED_OVERLAP', 'severity': 'error', 'visuals': ['a', 'b']},
+        ])
+
+    # PKG-T4-04 T51-11
+    def test_overlap_exemption_applies_only_to_declared_pair(self):
+        box = [10, 10, 100, 100]
+        spec = {'allow_overlaps': [['a', 'b']]}
+        self.visual('a', 'card', box)
+        self.visual('b', 'card', box)
+        self.assert_layout(preview.run(self.ws, self.project, spec=spec), 'PASS', [])
+        self.visual('c', 'card', box)
+        self.assert_layout(preview.run(self.ws, self.project, spec=spec), 'FAIL', [
+            {'code': 'UNDECLARED_OVERLAP', 'severity': 'error', 'visuals': ['a', 'c']},
+            {'code': 'UNDECLARED_OVERLAP', 'severity': 'error', 'visuals': ['b', 'c']},
+        ])
+
     def test_malformed_nested_containers_raise_bad_json(self):
         for key, value in (
             ('position', []), ('visual', None), ('visualType', []),

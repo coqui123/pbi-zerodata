@@ -2971,6 +2971,76 @@ class RewriteStrictForwardingTests(unittest.TestCase):
             self.assertNotIn("--strict", plain)
 
 
+class ArgumentValidationTests(unittest.TestCase):
+    # PKG-T4-04 A-mcp-6
+    def setUp(self):
+        self.workspace = os.path.abspath(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def build(self, tool, args):
+        return mcp.build_argv(mcp.BY_NAME[tool], args, self.workspace, None)
+
+    def assert_argv(self, tool, args, *tail):
+        self.assertEqual(self.build(tool, args), (["--workspace", self.workspace, tool, *tail], self.workspace))
+
+    def test_new_findings_require_since(self):
+        for tool in ("validate", "bpa", "audit"):
+            for since in ({}, {"since": ""}):
+                with self.subTest(tool=tool, since=since):
+                    with self.assertRaisesRegex(mcp.ToolError, "^argument since is required when fail_on is new$"):
+                        self.build(tool, {"fail_on": "new", **since})
+            with self.subTest(tool=tool, control=True):
+                argv, _ = self.build(tool, {"fail_on": "new", "since": "baseline"})
+                self.assertIn("--since=baseline", argv)
+                self.assertIn("--fail-on=new", argv)
+                self.assert_argv(tool, {"fail_on": "any"}, "--fail-on=any")
+
+    def test_perf_runs_bounds(self):
+        for runs in (0, 21):
+            with self.subTest(runs=runs):
+                with self.assertRaisesRegex(mcp.ToolError, r"\bruns\b"):
+                    self.build("perf", {"dax": "EVALUATE {1}", "runs": runs})
+        for runs in (1, 20):
+            with self.subTest(runs=runs):
+                self.assert_argv("perf", {"dax": "EVALUATE {1}", "runs": runs},
+                                 "--dax=EVALUATE {1}", f"--runs={runs}")
+
+    def test_perf_runs_bounds_in_tools_list(self):
+        reply = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.workspace, None)
+        perf = next(tool for tool in reply["result"]["tools"] if tool["name"] == "perf")
+        runs = perf["inputSchema"]["properties"]["runs"]
+        self.assertEqual((runs.get("minimum"), runs.get("maximum")), (1, 20))
+
+    def test_nonfinite_numbers_are_rejected(self):
+        for tool, arg, value in (
+            ("a11y", "min_font", float("nan")),
+            ("similar", "threshold", float("inf")),
+            ("check", "spec", {"checks": [{"expected": float("nan")}]}),
+        ):
+            with self.subTest(tool=tool, argument=arg):
+                with self.assertRaisesRegex(mcp.ToolError, rf"\b{arg}\b"):
+                    self.build(tool, {arg: value})
+
+    def test_positionals_cannot_skip_earlier_arguments(self):
+        for tool, args, missing in (
+            ("style", {"visual": "card1", "show": True}, "page"),
+            ("translate", {"target": "[Total Sales]"}, "code"),
+            ("audit", {"id": "finding1"}, "action"),
+        ):
+            with self.subTest(tool=tool):
+                with self.assertRaisesRegex(mcp.ToolError, rf"\b{missing}\b"):
+                    self.build(tool, args)
+
+    def test_positional_prefixes_keep_their_argv(self):
+        for tool, first, second in (
+            ("style", ("page", "Sales"), ("visual", "card1")),
+            ("translate", ("code", "fr-FR"), ("target", "[Total Sales]")),
+            ("audit", ("action", "waive"), ("id", "finding1")),
+        ):
+            with self.subTest(tool=tool):
+                self.assert_argv(tool, dict([first]), first[1])
+                self.assert_argv(tool, dict([first, second]), first[1], second[1])
+
+
 class CatalogBuilderTests(unittest.TestCase):
     def setUp(self):
         from contextlib import ExitStack
@@ -3590,7 +3660,7 @@ def main() -> int:
                                 for cls in (StagedCompileCountTests, OutputBudgetTests, NotificationTests, RequestValidationTests, InputBudgetTests,
                                             GitHookTests, InstallerTransactionTests,
                                             InstallerEntryPointTests, CatalogBuilderTests,
-                                            RewriteStrictForwardingTests, LifecycleReportTests,
+                                            RewriteStrictForwardingTests, ArgumentValidationTests, LifecycleReportTests,
                                             ProtectedWriteLifecycleTests, HarnessHonestyClassTests,
                                             MainWorkspaceLifecycleTests)])
     check(unittest.TextTestRunner().run(suite).wasSuccessful(), "budget / git hook fixtures")

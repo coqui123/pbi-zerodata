@@ -79,6 +79,7 @@ public static class Perf
             var samples = new List<Sample>(runs);
             string needle = normalized;
             bool collected = trace != null && trace.Started;
+            trace?.ResetOperationLatch();
             for (int i = 0; i < runs; i++)
             {
                 ctx.Guard(() => { ClearCache(server, databaseId); return 0; });
@@ -87,9 +88,14 @@ public static class Perf
                 List<EngineTrace.Hit> hits;
                 try
                 {
-                    hits = trace == null
-                        ? new List<EngineTrace.Hit>()
-                        : trace.Collect(1500, h => IsCompletion(h, needle));
+                    if (trace == null)
+                        hits = new List<EngineTrace.Hit>();
+                    else
+                    {
+                        bool incomplete;
+                        (hits, incomplete) = trace.CollectComplete(1500, h => IsCompletion(h, needle));
+                        if (incomplete) collected = false;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -108,6 +114,11 @@ public static class Perf
                     collected = false;
                 samples.Add(Interpret(hits, needle));
                 foreach (var h in hits) h.Text = "";
+            }
+            if (trace?.OperationIncomplete == true)
+            {
+                samples.Clear();
+                collected = false;
             }
             return Finish(ctx, samples, collected, action, key, workload);
         }

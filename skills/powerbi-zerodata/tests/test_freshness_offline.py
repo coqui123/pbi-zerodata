@@ -55,6 +55,29 @@ class FreshnessOfflineTests(unittest.TestCase):
         self.assertEqual(stale["coverage"], "COMPLETE")
         self.assertNotIn(over, json.dumps(stale))
 
+    # PKG-T4-04 A-freshness-3
+    def test_capture_partition_counts(self):
+        mixed = [
+            {"refreshed": (self.now - dt.timedelta(hours=24)).isoformat()},
+            {"refreshed": (self.now - dt.timedelta(hours=25)).isoformat()},
+            {"refreshed": (self.now - dt.timedelta(hours=48)).isoformat()},
+            {"refreshed": None},
+            {"refreshed": (self.now + dt.timedelta(hours=1)).isoformat()},
+        ]
+        for partitions, refresh, counts in (
+            (mixed, "STALE", {"total": 5, "fresh": 1, "stale": 2, "unknown": 2}),
+            ([], "UNKNOWN", {"total": 0, "fresh": 0, "stale": 0, "unknown": 0}),
+        ):
+            with self.subTest(refresh=refresh):
+                out = self.capture({"ok": True, "partitions": partitions})
+                self.assertEqual((out["refresh"], out["coverage"]), (refresh, "PARTIAL"))
+                self.assertEqual(out.get("partition_counts"), counts)
+
+    def test_labels_only_omits_partition_counts(self):
+        out = self.capture({"ok": True, "refresh": "FRESH", "coverage": "COMPLETE"})
+        self.assertEqual((out["refresh"], out["coverage"]), ("FRESH", "COMPLETE"))
+        self.assertNotIn("partition_counts", out)
+
     def test_engine_failure_stays_closed(self):
         secret = "1999-01-01T00:00:00Z"
         with self.assertRaises(PbzError) as caught:

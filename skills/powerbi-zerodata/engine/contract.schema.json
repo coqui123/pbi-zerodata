@@ -180,6 +180,7 @@
         "ok": { "const": true },
         "verb": { "const": "refresh" },
         "status": { "enum": ["PASS", "UNSUPPORTED"] },
+        "trace": { "enum": ["INCOMPLETE"] },
         "objects": {
           "type": "array",
           "items": {

@@ -105,7 +105,7 @@ class MemoryDisclosureFixtureTests(unittest.TestCase):
 
         self.enterContext(patch.object(mirror.dt, "datetime", FixtureClock))
         names = unittest.TestLoader().getTestCaseNames(MemoryDisclosureTests)
-        self.assertEqual(len(names), 10)
+        self.assertEqual(len(names), 13)
         excluded = {"private/key.bin", "private/index.json", "private/categories.bin"}
 
         def snapshot(root, private):
@@ -186,9 +186,9 @@ class MemoryDisclosureFixtureTests(unittest.TestCase):
                         stack.enter_context(patch.object(MemoryDisclosureTests, name, exercise))
                     result = unittest.TestResult()
                     unittest.TestSuite(MemoryDisclosureTests(name) for name in order).run(result)
-                self.assertEqual(result.testsRun, 10)
+                self.assertEqual(result.testsRun, len(names))
                 self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
-                self.assertEqual((build.call_count, pull.call_count, len(copies)), (1, 1, 20))
+                self.assertEqual((build.call_count, pull.call_count, len(copies)), (1, 1, 2 * len(names)))
 
 
 class MemoryDisclosureTests(unittest.TestCase):
@@ -225,6 +225,94 @@ class MemoryDisclosureTests(unittest.TestCase):
                                          "time_part": True}],
                             "hierarchies": []}],
                 "relationships": [], "coverage": "FULL", "predicates": "DONE"}
+
+    # PKG-T4-04 T36-13
+    def test_shape_run_and_load_retain_bands(self):
+        pol = policy.load(self.ws)
+        pol["disclosure"] = "shape"
+        policy.save(self.ws, pol)
+        with patch.object(memory, "engine_call", side_effect=self._engine), \
+                patch.object(memory.desktop, "require_port", return_value=1):
+            live = memory.run(self.ws, self.project)
+        loaded = memory.load(self.ws, self.project)
+        self.assertEqual(loaded["disclosure"], "shape")
+        self.assertIs(loaded["stale"], False)
+        for source, result in (("run", live), ("load", loaded)):
+            with self.subTest(source=source):
+                self.assertEqual(result["model"], {"size_band": "<1 MiB"})
+                self.assertEqual(result["tables"], [{
+                    "name": "Sales", "size_band": "1-10 MiB", "share_band": ">=20%",
+                    "columns": [{"name": "Date", "size_band": "<1 MiB", "share_band": "<1%",
+                                 "time_part": True}],
+                    "hierarchies": [],
+                }])
+
+    # PKG-T4-04 T36-13
+    def test_strict_nested_projection_is_exact_and_idempotent(self):
+        metadata = {"verb": "memory", "project": self.project.name,
+                    "saved_at": "2026-01-01T00:00:00", "mirror_rev": memory._rev(self.ws, self.project),
+                    "disclosure": "shape"}
+        path = Path(self.ws.pbz_dir) / "memory.json"
+        for name, field, value, projected in (
+            ("nested columns and hierarchies", "tables",
+             [{"name": "Sales", "size_band": "1-10 MiB", "share_band": ">=20%",
+               "columns": [{"name": "Date", "size_band": "<1 MiB", "share_band": "<1%",
+                            "segment_band": "1-9", "encoding": "Hash", "time_part": True}],
+               "hierarchies": [{"name": "Calendar", "size_band": "<1 MiB"}]}],
+             [{"name": "Sales", "columns": [{"name": "Date", "encoding": "Hash", "time_part": True}],
+               "hierarchies": [{"name": "Calendar"}]}]),
+            ("relationship count", "relationships",
+             [{"name": "r", "from": "Sales[Date]", "to": "Calendar[Date]",
+               "size_band": "<1 MiB", "ri_count": "1-9", "ri": "RI_OK"}],
+             [{"name": "r", "from": "Sales[Date]", "to": "Calendar[Date]", "ri": "RI_OK"}]),
+        ):
+            with self.subTest(case=name):
+                base = {"tables": [], "relationships": [], "coverage": "FULL", "predicates": "DONE"}
+                body = {**base, field: value}
+                expected = {**base, field: projected}
+                once = memory._strip_bands(body)
+                self.assertEqual(once, expected)
+                self.assertEqual(memory._strip_bands(once), expected)
+
+                path.write_text(json.dumps({**metadata, **body}), encoding="utf-8")
+                loaded = memory.load(self.ws, self.project)
+                self.assertEqual(loaded, {**metadata, **expected, "disclosure": "strict",
+                                          "stale": False, "saved": ".pbz/memory.json"})
+                path.write_text(json.dumps(loaded), encoding="utf-8")
+                self.assertEqual(memory.load(self.ws, self.project), loaded)
+
+    # PKG-T4-04 T36-13
+    def test_exhausted_probe_budget_refuses_run_but_allows_load(self):
+        pol = policy.load(self.ws)
+        pol["disclosure"] = "shape"
+        pol["budgets"]["probes_per_day"] = 1
+        policy.save(self.ws, pol)
+        path = Path(self.ws.pbz_dir) / "memory.json"
+        with patch.object(memory, "engine_call", side_effect=self._engine) as engine_call, \
+                patch.object(memory.desktop, "require_port", return_value=1):
+            first = memory.run(self.ws, self.project)
+            self.assertEqual(first["saved"], ".pbz/memory.json")
+            engine_call.assert_called_once()
+            budget = checks.budget_status(self.ws, "probes")
+            self.assertEqual(budget, {"used_today": 1, "limit": 1, "remaining": 0})
+            saved_bytes = path.read_bytes()
+            engine_call.reset_mock()
+
+            self.assertEqual(memory.run(self.ws, self.project), {
+                "verb": "memory", "status": "BUDGET",
+                "note": "daily probe budget reached; the user can reset it",
+            })
+            engine_call.assert_not_called()
+            self.assertEqual(path.read_bytes(), saved_bytes)
+            self.assertEqual(checks.budget_status(self.ws, "probes"), budget)
+
+            doc = json.loads(saved_bytes)
+            self.assertEqual(memory.load(self.ws, self.project), {
+                **first, "disclosure": "shape", "saved_at": doc["saved_at"],
+                "mirror_rev": doc["mirror_rev"], "stale": False,
+            })
+            engine_call.assert_not_called()
+            self.assertEqual(checks.budget_status(self.ws, "probes"), budget)
 
     def test_strict_live_and_cached_shape_drop_bands(self):
         """A-memory-3: one policy read supplies the live disclosure projection."""

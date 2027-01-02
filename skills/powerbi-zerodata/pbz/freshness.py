@@ -29,11 +29,10 @@ def classify_partitions(partitions, *, now, max_age_hours) -> dict:
     Matches the engine rule: age <= max_age_hours is FRESH, older is STALE, missing or future is UNKNOWN.
     No partitions is UNKNOWN / PARTIAL. Source publication is never inferred from a refresh time.
     """
-    stale = unknown = any_part = False
+    counts = dict.fromkeys(("fresh", "stale", "unknown"), 0)
     now = _aware(now)
     limit = dt.timedelta(hours=max_age_hours)
     for part in partitions if isinstance(partitions, list) else []:
-        any_part = True
         raw = part.get("refreshed") if isinstance(part, dict) else None
         state = "UNKNOWN"
         if isinstance(raw, str):
@@ -46,20 +45,28 @@ def classify_partitions(partitions, *, now, max_age_hours) -> dict:
                 age = now - instant
                 if age >= dt.timedelta(0):
                     state = "FRESH" if age <= limit else "STALE"
-        stale = stale or state == "STALE"
-        unknown = unknown or state == "UNKNOWN"
-    refresh = "STALE" if stale else "UNKNOWN" if unknown or not any_part else "FRESH"
-    coverage = "PARTIAL" if unknown or not any_part else "COMPLETE"
-    return {"refresh": refresh, "source_publication": "UNKNOWN", "coverage": coverage}
+        counts[state.lower()] += 1
+    total = sum(counts.values())
+    partial = counts["unknown"] > 0 or total == 0
+    refresh = "STALE" if counts["stale"] else "UNKNOWN" if partial else "FRESH"
+    coverage = "PARTIAL" if partial else "COMPLETE"
+    return {"refresh": refresh, "source_publication": "UNKNOWN", "coverage": coverage,
+            "partition_counts": {"total": total, **counts}}
 
 
-def _closed(refresh, coverage) -> dict:
+def _closed(refresh, coverage, partition_counts=None) -> dict:
     if not isinstance(refresh, str) or refresh not in REFRESH:
         refresh, coverage = "UNKNOWN", "PARTIAL"
     if not isinstance(coverage, str) or coverage not in COVERAGE:
         coverage = "PARTIAL"
-    return {"ok": True, "verb": "provenance", "refresh": refresh, "source_publication": "UNKNOWN",
-            "coverage": coverage, "note": _NOTE}
+    out = {"ok": True, "verb": "provenance", "refresh": refresh, "source_publication": "UNKNOWN",
+           "coverage": coverage, "note": _NOTE}
+    if (isinstance(partition_counts, dict)
+            and partition_counts.keys() == {"total", "fresh", "stale", "unknown"}
+            and all(type(count) is int and count >= 0 for count in partition_counts.values())
+            and sum(partition_counts[state] for state in ("fresh", "stale", "unknown")) == partition_counts["total"]):
+        out["partition_counts"] = partition_counts
+    return out
 
 
 def capture(ws, project, max_age_hours=24, now=None):
@@ -79,7 +86,7 @@ def capture(ws, project, max_age_hours=24, now=None):
     if "partitions" in result:
         labels = classify_partitions(result.get("partitions"), now=now or dt.datetime.now(dt.timezone.utc),
                                      max_age_hours=max_age_hours)
-        return _closed(labels["refresh"], labels["coverage"])
+        return _closed(labels["refresh"], labels["coverage"], labels["partition_counts"])
     return _closed(result.get("refresh"), result.get("coverage"))
 
 
