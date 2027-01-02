@@ -508,7 +508,7 @@ class MirrorTransactionTests(unittest.TestCase):
 
         def race(path, *args, **kwargs):
             real_mkdir(path, *args, **kwargs)
-            if path == newdir:
+            if os.path.normpath(path) == os.path.normpath(newdir):
                 raise FileExistsError(path)
 
         def fn():
@@ -528,7 +528,7 @@ class MirrorTransactionTests(unittest.TestCase):
 
         def race(path, *args, **kwargs):
             real_mkdir(path, *args, **kwargs)
-            if path == newdir:
+            if os.path.normpath(path) == os.path.normpath(newdir):
                 # The disclosed residual window allows capture of a replacement identity.
                 os.rmdir(path)
                 real_mkdir(path, *args, **kwargs)
@@ -610,7 +610,7 @@ class MirrorTransactionTests(unittest.TestCase):
         real_rmdir = os.rmdir
 
         def fail_cleanup(path, *args, **kwargs):
-            if path == newdir:
+            if os.path.normpath(path) == os.path.normpath(newdir):
                 raise PermissionError("synthetic cleanup fault")
             return real_rmdir(path, *args, **kwargs)
 

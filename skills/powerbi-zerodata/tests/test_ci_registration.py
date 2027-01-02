@@ -12633,6 +12633,10 @@ class CiRegistrationTests(unittest.TestCase):
                     'test_restore_success_has_no_failures_key',
                     'test_restore_reports_failure_stages_without_paths',
                     'test_restore_marker_stage_vocabulary_is_closed',
+                    'test_external_mkdir_winner_preserved_on_rollback',
+                    'test_disclosed_mkdir_to_identity_capture_window_removes_replacement',
+                    'test_write_after_delete_enlists_missing_directory',
+                    'test_recovery_preserves_directory_replaced_before_cleanup',
                 }:
                     # The package adds A-evidence-6 cases outside the original inventory.
                     # PKG-T3-10 witness cases are likewise outside it.
