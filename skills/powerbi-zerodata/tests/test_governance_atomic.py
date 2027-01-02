@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import builtins
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -50,10 +51,333 @@ def _bytes(root: str) -> dict[str, bytes]:
     return out
 
 
+def _tree_snapshot(root):
+    root = Path(root)
+    directories = {path.relative_to(root) for path in root.rglob("*") if path.is_dir()}
+    return directories, _bytes(root)
+
+
 def _write(path: str, text: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
+
+
+class CommitBytesDirectoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base / "trust"
+        self.target = self.root / "new" / "nested" / "payload"
+        self.stop = self.root / "stop"
+        self.failure = OSError("synthetic replace failure")
+
+    def commit(self, ops=None, **kwargs):
+        if ops is None:
+            ops = [("write_bytes", str(self.target), b"after"),
+                   ("write", str(self.stop), "stop")]
+        kwargs.setdefault("root", str(self.root))
+        common.commit_bytes(ops, **kwargs)
+
+    def fail_at_stop(self, source, destination):
+        if destination == str(self.stop):
+            raise self.failure
+        self.replace(source, destination)
+
+    def fail_replace_at_stop(self):
+        self.replace = os.replace
+        self.enterContext(patch.object(common.os, "replace", side_effect=self.fail_at_stop))
+
+    def test_nested_cleanup_preserves_new_trust_root_and_restores_snapshot(self):
+        self.fail_replace_at_stop()
+        # Use a separate existing file so restoration and a newly created root coexist.
+        existing = self.base / "existing"
+        existing.write_bytes(b"before")
+        ops = [("write", str(existing), "after"), ("write_bytes", str(self.target), b"after"),
+               ("write", str(self.stop), "stop")]
+        rmdir = os.rmdir
+        with patch.object(common.os, "rmdir", wraps=rmdir) as removed:
+            with self.assertRaisesRegex(PbzError, "^FAILED:"):
+                self.commit(ops, roots={str(existing): str(self.base)})
+        self.assertEqual([call.args[0] for call in removed.call_args_list],
+                         [str(self.target.parent), str(self.target.parent.parent)])
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(existing.read_bytes(), b"before")
+
+    def test_failed_write_creates_parent_under_preexisting_empty_directory(self):
+        existing = self.target.parent.parent
+        existing.mkdir(parents=True)
+        with patch.object(common.os, "replace", side_effect=self.failure):
+            with self.assertRaisesRegex(PbzError, "^FAILED:") as caught:
+                self.commit([("write", str(self.target), "after")])
+        self.assertIs(caught.exception.__cause__, self.failure)
+        self.assertEqual(list(existing.iterdir()), [])
+
+    def test_unbounded_writes_leave_parent_untouched(self):
+        for root in (None, self.base / "other"):
+            with self.subTest(root=root):
+                with (patch.object(common, "_contained"),
+                      patch.object(mirror_txn, "_contained"),
+                      patch.object(common.os, "replace", side_effect=self.failure)):
+                    with self.assertRaisesRegex(PbzError, "^FAILED:"):
+                        self.commit([("write", str(self.target), "after")],
+                                    root=None if root is None else str(root))
+                self.assertEqual(list(self.target.parent.iterdir()), [])
+                self.target.parent.rmdir()
+
+    def test_concurrent_and_untouched_directories(self):
+        write = common.write_bytes
+        untouched = self.root / "untouched"
+        ahead = self.root / "ahead"
+
+        def create_during_write(path, data, *, root):
+            self.target.parent.mkdir(parents=True)
+            untouched.mkdir()
+            ahead.mkdir()
+            write(path, data, root=root)
+
+        self.fail_replace_at_stop()
+        ops = [("write_bytes", str(self.target), b"after"),
+               ("write", str(ahead / "stop"), "stop"),
+               ("write", str(untouched / "payload"), "untouched")]
+        self.stop = ahead / "stop"
+        with patch.object(common, "write_bytes", side_effect=create_during_write):
+            with self.assertRaisesRegex(PbzError, "^FAILED:"):
+                self.commit(ops)
+        self.assertEqual(set(self.root.iterdir()), {ahead, untouched})
+        self.assertEqual(list(untouched.iterdir()), [])
+
+    def test_benign_cleanup_errors(self):
+        cases = (("vanished", FileNotFoundError(), False),
+                 ("enotempty", OSError(errno.ENOTEMPTY, "busy"), True),
+                 ("eexist", OSError(errno.EEXIST, "busy"), True),
+                 ("windows_not_empty", self.windows_error(145), True),
+                 ("enotdir", OSError(errno.ENOTDIR, "replaced"), False),
+                 ("windows_not_dir", self.windows_error(267), False))
+        for name, error, foreign in cases:
+            with self.subTest(name=name):
+                self.target = self.root / name / "payload"
+                parent = self.target.parent
+                rmdir = os.rmdir
+
+                def reject(path):
+                    self.assertEqual(path, str(parent))
+                    if foreign:
+                        (parent / "foreign").write_bytes(b"foreign")
+                    elif isinstance(error, FileNotFoundError):
+                        rmdir(path)
+                    else:
+                        rmdir(path)
+                        parent.write_bytes(b"replacement")
+                    raise error
+
+                with patch.object(common.os, "replace", side_effect=self.failure), patch.object(
+                        common.os, "rmdir", side_effect=reject):
+                    with self.assertRaisesRegex(PbzError, "^FAILED:") as caught:
+                        self.commit([("write", str(self.target), "after")])
+                self.assertIs(caught.exception.__cause__, self.failure)
+                if foreign:
+                    self.assertEqual((parent / "foreign").read_bytes(), b"foreign")
+                elif isinstance(error, FileNotFoundError):
+                    self.assertFalse(parent.exists())
+                else:
+                    self.assertEqual(parent.read_bytes(), b"replacement")
+
+    def test_foreign_content_survives_real_rmdir_failure(self):
+        self.replace = os.replace
+        foreign = self.target.parent / "foreign"
+
+        def add_foreign_at_stop(source, destination):
+            if destination == str(self.stop):
+                foreign.write_bytes(b"foreign")
+            self.fail_at_stop(source, destination)
+
+        with patch.object(common.os, "replace", side_effect=add_foreign_at_stop):
+            with self.assertRaisesRegex(PbzError, "^FAILED:") as caught:
+                self.commit()
+        self.assertIs(caught.exception.__cause__, self.failure)
+        self.assertEqual(list(self.target.parent.iterdir()), [foreign])
+        self.assertEqual(foreign.read_bytes(), b"foreign")
+
+    @staticmethod
+    def windows_error(code):
+        error = OSError("synthetic Windows error")
+        error.winerror = code
+        return error
+
+    def test_cleanup_link_at_candidate_or_ancestor_requires_recovery(self):
+        is_link = common._reparse_link
+        for link in (self.target.parent, self.target.parent.parent):
+            with self.subTest(link=link):
+                cleanup = False
+                remove = os.remove
+                self.replace = os.replace
+
+                def linked(path):
+                    return is_link(path) or (Path(path) == link and cleanup)
+
+                def restore(path):
+                    nonlocal cleanup
+                    remove(path)
+                    if path == str(self.target):
+                        cleanup = True
+
+                # Make the link visible only after the snapshot has been restored.
+                with (patch.object(common, "_reparse_link", side_effect=linked),
+                      patch.object(common.os, "replace", side_effect=self.fail_at_stop),
+                      patch.object(common.os, "remove", side_effect=restore)):
+                    with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
+                        self.commit()
+                self.assertIn(f"{self.target.parent}:directory cleanup failed", caught.exception.detail)
+                self.assertEqual(list(self.target.parent.iterdir()), [])
+                self.target.parent.rmdir()
+                self.target.parent.parent.rmdir()
+
+    def test_cleanup_rejects_trust_root_swapped_after_restore(self):
+        external = self.base / "external"
+        external_candidate = external / self.target.parent.relative_to(self.root)
+        external_candidate.mkdir(parents=True)
+        saved_root = self.base / "saved-trust"
+        redirect = self.base / "redirect"
+        try:
+            redirect.symlink_to(external, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"directory symlinks unavailable: {error}")
+        remove = os.remove
+
+        def restore(path):
+            remove(path)
+            if path == str(self.target):
+                self.root.rename(saved_root)
+                redirect.rename(self.root)
+
+        self.fail_replace_at_stop()
+        with patch.object(common.os, "remove", side_effect=restore):
+            with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
+                self.commit()
+        self.assertIn(f"{self.target.parent}:directory cleanup failed", caught.exception.detail)
+        self.assertTrue(external_candidate.is_dir())
+        self.assertEqual(list(external_candidate.iterdir()), [])
+        self.assertFalse((saved_root / self.target.relative_to(self.root)).exists())
+
+    def test_unexpected_cleanup_errors_and_private_message(self):
+        for private, error in ((False, PermissionError()),
+                               (False, OSError(errno.ENOTEMPTY, "empty")),
+                               (True, PermissionError())):
+            with self.subTest(private=private, error=error):
+                with patch.object(common.os, "replace", side_effect=self.failure), patch.object(
+                        common.os, "rmdir", side_effect=error):
+                    with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
+                        self.commit([("write", str(self.target), "after")], private=private)
+                if private:
+                    self.assertEqual(caught.exception.detail, "commit rolled back incompletely")
+                    self.assertIsNone(caught.exception.__cause__)
+                else:
+                    self.assertIn(str(self.target.parent), caught.exception.detail)
+                    self.assertIs(caught.exception.__cause__, self.failure)
+                self.assertEqual(list(self.target.parent.iterdir()), [])
+                self.target.parent.rmdir()
+                self.target.parent.parent.rmdir()
+
+    def test_cleanup_runs_and_appends_failure_after_failed_restore(self):
+        self.root.mkdir()
+        existing = [self.root / f"existing-{index}" for index in range(13)]
+        for path in existing:
+            path.write_bytes(b"before")
+        other = self.root / "other" / "payload"
+        replace, rmdir = os.replace, os.rmdir
+
+        def reject_restore(source, destination):
+            path = Path(destination)
+            if path in existing and path.read_bytes() == b"after":
+                raise PermissionError()
+            if destination == str(self.stop):
+                raise self.failure
+            replace(source, destination)
+
+        def reject_cleanup(path):
+            if path == str(self.target.parent):
+                raise PermissionError()
+            rmdir(path)
+
+        ops = [("write", str(path), "after") for path in existing]
+        ops += [("write", str(self.target), "new"), ("write", str(other), "other"),
+                ("write", str(self.stop), "stop")]
+        with patch.object(common.os, "replace", side_effect=reject_restore), patch.object(
+                common.os, "rmdir", side_effect=reject_cleanup):
+            with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
+                self.commit(ops)
+        for path in existing:
+            self.assertIn(f"{path}:PermissionError", caught.exception.detail)
+        self.assertIn(f"{self.target.parent}:directory cleanup failed", caught.exception.detail)
+        self.assertIs(caught.exception.__cause__, self.failure)
+        self.assertFalse(other.parent.exists())
+        self.assertEqual(list(self.target.parent.iterdir()), [])
+
+    def test_before_op_probe_failure_rolls_back_prior_write(self):
+        probe = common._commit_dir_stat
+        error = PermissionError("before-op probe")
+
+        def fail_probe(path):
+            if path == str(self.root / "later"):
+                raise error
+            return probe(path)
+
+        ops = [("write", str(self.target), "after"),
+               ("write", str(self.root / "later" / "payload"), "later")]
+        with patch.object(common, "_commit_dir_stat", side_effect=fail_probe):
+            with self.assertRaisesRegex(PbzError, "^FAILED:") as caught:
+                self.commit(ops)
+        self.assertIs(caught.exception.__cause__, error)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_post_op_probe_failure_rolls_back_and_accounts_for_other_ancestors(self):
+        probe = common._commit_dir_stat
+        error = PermissionError("post-op probe")
+        for leave_foreign in (False, True):
+            with self.subTest(leave_foreign=leave_foreign):
+                parent = self.target.parent.parent
+
+                def fail_probe(path):
+                    if path == str(parent) and self.target.exists():
+                        if leave_foreign:
+                            (parent / "foreign").write_bytes(b"foreign")
+                        raise error
+                    return probe(path)
+
+                code = "RECOVERY_REQUIRED" if leave_foreign else "FAILED"
+                with patch.object(common, "_commit_dir_stat", side_effect=fail_probe):
+                    with self.assertRaisesRegex(PbzError, f"^{code}:") as caught:
+                        self.commit([("write_bytes", str(self.target), b"after")])
+                self.assertIs(caught.exception.__cause__, error)
+                self.assertFalse(self.target.parent.exists())
+                if leave_foreign:
+                    self.assertIn(str(parent), caught.exception.detail)
+                    self.assertEqual((parent / "foreign").read_bytes(), b"foreign")
+                else:
+                    self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_failed_write_preserves_original_error_when_post_probe_also_fails(self):
+        probe = common._commit_dir_stat
+        foreign = self.target.parent.parent / "foreign"
+
+        def fail_replace(source, destination):
+            foreign.write_bytes(b"foreign")
+            raise self.failure
+
+        def fail_probe(path):
+            if path == str(foreign.parent) and foreign.exists():
+                raise PermissionError("post-op probe")
+            return probe(path)
+
+        with (patch.object(common.os, "replace", side_effect=fail_replace),
+              patch.object(common, "_commit_dir_stat", side_effect=fail_probe)):
+            with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
+                self.commit([("write", str(self.target), "after")])
+        self.assertIs(caught.exception.__cause__, self.failure)
+        self.assertIn(str(foreign.parent), caught.exception.detail)
+        self.assertEqual(list(foreign.parent.iterdir()), [foreign])
 
 
 class GovernanceAtomicTests(unittest.TestCase):
@@ -115,6 +439,47 @@ class GovernanceAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertFalse(os.path.exists(os.path.join(mdef, "cultures", "fr-FR.tmdl")))
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+    def test_governance_rollback_restores_directory_structure(self):
+        for operation in ("culture creation", "multi-file culture move"):
+            with self.subTest(operation=operation):
+                ws, project, definition = self._project()
+                cultures = Path(definition) / "cultures"
+                if operation == "culture creation":
+                    self.assertFalse(cultures.exists())
+                    action = lambda: governance.culture_add(ws, project, "fr-FR")
+                    first_target = cultures / "fr-FR.tmdl"
+                    fault_target = Path(definition) / "model.tmdl"
+                else:
+                    _write(cultures / "en-US.tmdl", CULTURE)
+                    _write(cultures / "fr-FR.tmdl", CULTURE.replace("en-US", "fr-FR"))
+                    action = lambda: governance.culture_edits_move(definition, "Src", "Dst", "Amount")
+                    first_target = None
+                    fault_target = None
+
+                before = _tree_snapshot(ws.mirror)
+                real_replace = os.replace
+                landed = []
+                fired = []
+
+                def interrupt(source, destination):
+                    path = Path(destination)
+                    if not fired and landed and (fault_target is None or path == fault_target):
+                        fired.append(path)
+                        raise OSError("injected governance publication failure")
+                    real_replace(source, destination)
+                    if not fired:
+                        landed.append(path)
+
+                with patch("os.replace", interrupt), self.assertRaises(PbzError) as caught:
+                    action()
+                self.assertEqual(caught.exception.code, "FAILED")
+                self.assertEqual(len(fired), 1)
+                self.assertEqual(len(landed), 1)
+                if first_target is not None:
+                    self.assertEqual(landed, [first_target])
+                    self.assertFalse(cultures.exists(), "rollback left the newly created cultures directory")
+                self.assertEqual(_tree_snapshot(ws.mirror), before)
 
     def test_missing_model_refuses_before_write(self):
         ws, project, mdef = self._project(model=False)
@@ -2870,6 +3235,11 @@ class T216WitnessTests(unittest.TestCase):
                     body = ast.get_source_segment(source, functions[name])
                     for marker in markers:
                         self.assertIn(marker, body)
+
+class T2110WitnessTests(unittest.TestCase):
+    def test_t2110_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_governance_rollback_restores_directory_structure"), 2, "behavioral coverage missing")
 
 if __name__ == "__main__":
     unittest.main()

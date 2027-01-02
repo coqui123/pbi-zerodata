@@ -26,6 +26,7 @@
   <ItemGroup>
     <Compile Include="../PlanScan.cs" Link="PlanScan.cs" />
     <Compile Include="../Canonicalize.cs" Link="Canonicalize.cs" />
+    <Compile Include="../Trace.cs" Link="Trace.cs" />
     <Compile Include="../ReadinessCursor.cs" Link="ReadinessCursor.cs" />
     <Compile Include="../NameIndex.cs" Link="NameIndex.cs" />
     <Compile Include="../CompileCache.cs" Link="CompileCache.cs" />
