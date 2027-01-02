@@ -161,9 +161,10 @@ public static class Refresh
             trace?.Arm();
             var results = ctx.Guard(() => server.Execute(tmsl));
             List<EngineTrace.Hit> hits = new();
+            bool incomplete = false;
             if (trace != null && trace.Started)
             {
-                try { hits = trace.Collect(200, null); }
+                try { (hits, incomplete) = trace.CollectComplete(200, null); }
                 catch (Exception ex)
                 {
                     ctx.LogText("trace collect failed " + Errors.Classify(ex));
@@ -183,8 +184,13 @@ public static class Refresh
                 return o;
             }
             var fields = new JsonObject { ["status"] = "PASS" };
-            var objects = DurationObjects(hits, candidates);
-            if (objects != null) fields["objects"] = objects;
+            if (incomplete)
+                fields["trace"] = "INCOMPLETE";
+            else
+            {
+                var objects = DurationObjects(hits, candidates);
+                if (objects != null) fields["objects"] = objects;
+            }
             return Ctx.Ok("refresh", fields);
         }
         finally

@@ -851,6 +851,8 @@ def refresh(ws, project, tables: list[str] | None) -> dict:
     else:
         status = res.get("status")
         out["status"] = status if status in _REFRESH_STATUS else "ERROR"
+        if res.get("trace") == "INCOMPLETE":
+            out["trace"] = "INCOMPLETE"
     return out
 
 
