@@ -257,6 +257,33 @@ def _font_pt(node) -> float | None:
     return None
 
 
+def _transparency_candidates(prop: str):
+    if prop.endswith("Color"):
+        yield prop.removesuffix("Color") + "Transparency"
+    if prop == "background":
+        yield "transparency"
+    else:
+        yield prop + "Transparency"
+    if prop == "detailBackgroundColor":
+        yield "detailTransparency"
+
+
+def _transparency_literal(node) -> float | None:
+    percent = _font_pt(node)
+    return None if percent is None else max(0, percent)
+
+
+def _transparency(props, prop, types) -> float | None:
+    for candidate in _transparency_candidates(prop):
+        if candidate in props:
+            return _transparency_literal(props[candidate])
+    claimed = {candidate for other in props if other != prop and types.get(other) == "color"
+               for candidate in _transparency_candidates(other)}
+    if any(re.search("transparency", key, re.I) and key not in claimed for key in props):
+        return None
+    return 0
+
+
 def luminance(hex6: str) -> float:
     def ch(c):
         c = c / 255
@@ -408,7 +435,11 @@ def audit(ws, project, page: str | None = None, min_font: float = 9.0) -> dict:
             vbg = None
             for obj, e in _entries(body, "visualContainerObjects"):
                 if obj == "background" and _lit(e["properties"].get("show")) != "false":
-                    vbg = _hex(e["properties"].get("color")) or vbg
+                    props = e["properties"]
+                    color = _hex(props.get("color"))
+                    transparency = _transparency_literal(props["transparency"]) if "transparency" in props else 0
+                    if color and (transparency is None or transparency < 100):
+                        vbg = color, transparency, "container.background.color"
             for section in ("objects", "visualContainerObjects"):
                 objs = (vobjs if section == "objects" else cat["container"])
                 for obj, e in _entries(body, section):
@@ -417,7 +448,16 @@ def audit(ws, project, page: str | None = None, min_font: float = 9.0) -> dict:
                     texts = [p for p in props if types.get(p) == "color" and re.search(r"(font|text|label)?colou?r$", p, re.I)
                              and not re.search(r"back|fill|border|outline|grid|shadow|line", p, re.I)]
                     bgs = [p for p in props if types.get(p) == "color" and re.search(r"back|fill", p, re.I)]
-                    bg = next((_hex(props[p]) for p in bgs if _hex(props[p])), None)
+                    bg = None
+                    pre = "container." if section == "visualContainerObjects" else ""
+                    for p in bgs:
+                        color = _hex(props[p])
+                        if color is None:
+                            continue
+                        transparency = _transparency(props, p, types)
+                        if transparency is None or transparency < 100:
+                            bg = color, transparency, f"{pre}{obj}.{p}"
+                            break
                     if bg is None and section == "visualContainerObjects" and obj in ("title", "subTitle"):
                         bg = vbg
                     big = _font_pt(props.get("fontSize")) or 0
@@ -425,9 +465,14 @@ def audit(ws, project, page: str | None = None, min_font: float = 9.0) -> dict:
                     for p in texts:
                         fg = _hex(props[p])
                         if fg and bg:
-                            ratio = contrast(fg, bg)
+                            color, transparency, background_prop = bg
+                            if transparency is None or transparency > 0:
+                                amount = "non-static" if transparency is None else f"{transparency:g}%"
+                                add("info", "A11Y_CONTRAST_UNVERIFIED", pname, vid,
+                                    f"{pre}{obj}.{p} contrast is unverified: {background_prop} transparency is {amount}")
+                                continue
+                            ratio = contrast(fg, color)
                             if ratio < need:
-                                pre = "container." if section == "visualContainerObjects" else ""
                                 add("warning", "A11Y_LOW_CONTRAST", pname, vid,
                                     f"{pre}{obj}.{p} on its background has contrast {ratio:.2f}:1 (needs {need:g}:1)",
                                     f'pbz style "{pname}" {vid} --set {pre}{obj}.{p}=#000000 (or a darker / lighter theme color)')
