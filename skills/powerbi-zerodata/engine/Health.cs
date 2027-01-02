@@ -23,6 +23,7 @@ public static class Health
     public static JsonObject Run(Req req, Ctx ctx)
     {
         int port = req.Port();
+        bool includeSummary = req.Bool("state_summary") ?? false;
         using var conn = Conn.Open(ctx, port);
         var meta = conn.Meta;
         var scrub = new Scrubber(meta.KnownNames());
@@ -94,7 +95,7 @@ public static class Health
         }
 
         var relStates = rels.Select(r => r.State).ToArray();
-        var body = HealthStates.Report(tables, relStates, errors, false);
+        var body = HealthStates.Report(tables, relStates, errors, includeSummary);
         return Ctx.Ok("health", body);
     }
 }

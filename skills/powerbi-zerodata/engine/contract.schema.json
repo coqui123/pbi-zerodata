@@ -126,7 +126,93 @@
             "then": { "not": { "required": ["message"] } }
           }
         },
-        "unprocessed_tables": { "type": "array", "items": { "$ref": "#/$defs/name" } }
+        "unprocessed_tables": { "type": "array", "items": { "$ref": "#/$defs/name" } },
+        "state_summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "measure": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "READY": { "$ref": "#/$defs/count" },
+                "NO_DATA": { "$ref": "#/$defs/count" },
+                "CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "SEMANTIC_ERROR": { "$ref": "#/$defs/count" },
+                "EVALUATION_ERROR": { "$ref": "#/$defs/count" },
+                "DEPENDENCY_ERROR": { "$ref": "#/$defs/count" },
+                "INCOMPLETE": { "$ref": "#/$defs/count" },
+                "SYNTAX_ERROR": { "$ref": "#/$defs/count" },
+                "FORCE_CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "STATE_UNKNOWN": { "$ref": "#/$defs/count" }
+              }
+            },
+            "column": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "READY": { "$ref": "#/$defs/count" },
+                "NO_DATA": { "$ref": "#/$defs/count" },
+                "CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "SEMANTIC_ERROR": { "$ref": "#/$defs/count" },
+                "EVALUATION_ERROR": { "$ref": "#/$defs/count" },
+                "DEPENDENCY_ERROR": { "$ref": "#/$defs/count" },
+                "INCOMPLETE": { "$ref": "#/$defs/count" },
+                "SYNTAX_ERROR": { "$ref": "#/$defs/count" },
+                "FORCE_CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "STATE_UNKNOWN": { "$ref": "#/$defs/count" }
+              }
+            },
+            "partition": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "READY": { "$ref": "#/$defs/count" },
+                "NO_DATA": { "$ref": "#/$defs/count" },
+                "CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "SEMANTIC_ERROR": { "$ref": "#/$defs/count" },
+                "EVALUATION_ERROR": { "$ref": "#/$defs/count" },
+                "DEPENDENCY_ERROR": { "$ref": "#/$defs/count" },
+                "INCOMPLETE": { "$ref": "#/$defs/count" },
+                "SYNTAX_ERROR": { "$ref": "#/$defs/count" },
+                "FORCE_CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "STATE_UNKNOWN": { "$ref": "#/$defs/count" }
+              }
+            },
+            "hierarchy": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "READY": { "$ref": "#/$defs/count" },
+                "NO_DATA": { "$ref": "#/$defs/count" },
+                "CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "SEMANTIC_ERROR": { "$ref": "#/$defs/count" },
+                "EVALUATION_ERROR": { "$ref": "#/$defs/count" },
+                "DEPENDENCY_ERROR": { "$ref": "#/$defs/count" },
+                "INCOMPLETE": { "$ref": "#/$defs/count" },
+                "SYNTAX_ERROR": { "$ref": "#/$defs/count" },
+                "FORCE_CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "STATE_UNKNOWN": { "$ref": "#/$defs/count" }
+              }
+            },
+            "relationship": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "READY": { "$ref": "#/$defs/count" },
+                "NO_DATA": { "$ref": "#/$defs/count" },
+                "CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "SEMANTIC_ERROR": { "$ref": "#/$defs/count" },
+                "EVALUATION_ERROR": { "$ref": "#/$defs/count" },
+                "DEPENDENCY_ERROR": { "$ref": "#/$defs/count" },
+                "INCOMPLETE": { "$ref": "#/$defs/count" },
+                "SYNTAX_ERROR": { "$ref": "#/$defs/count" },
+                "FORCE_CALCULATION_NEEDED": { "$ref": "#/$defs/count" },
+                "STATE_UNKNOWN": { "$ref": "#/$defs/count" }
+              }
+            }
+          }
+        }
       }
     },
 

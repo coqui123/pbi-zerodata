@@ -32,7 +32,7 @@ public static class HealthStates
                 unprocessed.Add(table.Name);
         }
 
-        return new JsonObject
+        var report = new JsonObject
         {
             ["objects"] = new JsonObject
             {
@@ -44,5 +44,27 @@ public static class HealthStates
             ["errors"] = errors,
             ["unprocessed_tables"] = unprocessed,
         };
+
+        if (includeSummary)
+        {
+            var summary = new JsonObject();
+            AddCounts("measure", tables.SelectMany(table => table.Measures));
+            AddCounts("column", tables.SelectMany(table => table.Columns));
+            AddCounts("partition", tables.SelectMany(table => table.Partitions));
+            AddCounts("hierarchy", tables.SelectMany(table => table.Hierarchies));
+            AddCounts("relationship", relationshipStates);
+            report["state_summary"] = summary;
+
+            void AddCounts(string kind, IEnumerable<int> states)
+            {
+                var counts = new JsonObject();
+                foreach (var group in states.GroupBy(StateName))
+                    counts[group.Key] = group.Count();
+                if (counts.Count > 0)
+                    summary[kind] = counts;
+            }
+        }
+
+        return report;
     }
 }
