@@ -881,6 +881,7 @@ class UnusedFilterPathTests(unittest.TestCase):
         text = self._read(project, "relationships.tmdl")
         self.assertNotIn("relationship rAB", text)
         self.assertNotIn("relationship rBG", text)
+        return out
 
     def test_s1_witness_states(self):
         _ws, _project, graph = self._build(*self._s1())
@@ -1419,6 +1420,49 @@ class UnusedFilterPathTests(unittest.TestCase):
         ))
         self._expect(graph, "unused", [("column", "Alpha", "ADate")])
         self._remove_adate(ws, project)
+
+    # PKG-T4-03 T07-8
+    def test_s17_coupled_deletion_restores_every_model_byte(self):
+        # S17 is a known retention exception: the private table is deleted too.
+        ws, project, _graph = self._build(*self._limitation())
+        before = _bytes(project.mirror_model)
+        out = self._remove_adate(ws, project)
+        self.assertNotIn("column ADate", self._read(project, "tables", "Alpha.tmdl"))
+        self.assertNotIn("ref table DateTableTemplate_Mid", self._read(project, "model.tmdl"))
+        restored = unused.restore(ws, project, out["restore_point"])
+        self.assertEqual(restored["result"], "RESTORED")
+        self.assertEqual(_bytes(project.mirror_model), before)
+
+    # PKG-T4-03 T07-8
+    def test_s17_coupled_deletion_rolls_back_on_manifest_write_failure(self):
+        ws, project, _graph = self._build(*self._limitation())
+        before = _bytes(ws.root)
+        at_fault = []
+        write_text = common.write_text
+
+        def fail_manifest(path, *args, **kwargs):
+            if os.path.basename(path) == "manifest.json":
+                # Capture state only; assert outside the rollback handler so an
+                # AssertionError cannot be translated into the expected FAILED.
+                at_fault.append({
+                    "mid_table_exists": os.path.exists(self._path(project, "tables", "DateTableTemplate_Mid.tmdl")),
+                    "alpha": self._read(project, "tables", "Alpha.tmdl"),
+                    "model": self._read(project, "model.tmdl"),
+                    "rels": self._read(project, "relationships.tmdl"),
+                })
+                raise OSError("injected manifest failure")
+            return write_text(path, *args, **kwargs)
+
+        with patch.object(common, "write_text", fail_manifest), self.assertRaises(PbzError) as caught:
+            unused.remove(ws, project, only=["column"])
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(at_fault), 1)
+        self.assertFalse(at_fault[0]["mid_table_exists"])
+        self.assertNotIn("column ADate", at_fault[0]["alpha"])
+        self.assertNotIn("ref table DateTableTemplate_Mid", at_fault[0]["model"])
+        self.assertNotIn("relationship rAB", at_fault[0]["rels"])
+        self.assertNotIn("relationship rBG", at_fault[0]["rels"])
+        self.assertEqual(_bytes(ws.root), before)
 
 
 class UnusedLoadedQueryTests(unittest.TestCase):

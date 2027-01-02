@@ -1020,6 +1020,44 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertEqual(caught.exception.detail, "SIZE_CAP")
         self.assertEqual(os.path.getsize(path), evidence.LOG_CAP)
 
+    # PKG-T4-03 T32-6
+    def test_multibyte_encoded_cap_and_chained_review(self):
+        cap = 1024 * 1024
+        self.assertEqual(evidence.LOG_CAP, cap)
+
+        def batch(padding):
+            summary = {"errors": 0, "warnings": 0, "outcome": "PASS"}
+            return [_line("validate", "PARSED", "validate", summary, project="Other" + padding),
+                    _line("validate", "PARSED", "validate", summary)]
+
+        path = Path(self._write_log("\n".join(batch("")) + "\n"))
+        space = cap - path.stat().st_size
+        padding = "é" * (space // 2) + "x" * (space % 2)
+        path.unlink()
+        # The whole stamped JSON record, including its LF, counts toward the cap.
+        evidence._append_lines(self.ws, [json.loads(line) for line in batch(padding)])
+        exact = path.read_bytes()
+        self.assertEqual(len(exact), cap)
+        self.assertIn("é".encode("utf-8"), exact)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        reviewed = self._review()
+        self.assertNotEqual(reviewed.get("result"), "INCOMPLETE")
+        self.assertTrue(any(item["status"] != "NOT_RUN" for item in reviewed["evidence"]))
+        with self.assertRaises(PbzError) as caught:
+            evidence._append_lines(self.ws, [json.loads(line) for line in batch(padding + "x")])
+        self.assertEqual((caught.exception.code, caught.exception.detail), ("REFUSED", evidence.OVER_CAP))
+        self.assertEqual(path.read_bytes(), exact)
+        self.assertEqual(self._review()["evidence"], reviewed["evidence"])
+
+        # Re-sign the over-cap record so only its byte size invalidates review.
+        self._write_log("\n".join(batch(padding + "x")) + "\n")
+        self.assertEqual(path.stat().st_size, cap + 1)
+        packets = len(self.packets)
+        with self.assertRaises(PbzError) as caught:
+            self._review()
+        self.assertEqual((caught.exception.code, caught.exception.detail), ("REFUSED", evidence.OVER_CAP))
+        self.assertEqual(len(self.packets), packets)
+
     def test_growth_during_final_contained_refuses_cap(self):
         """Cap must use a fresh fstat after identity/containment, not a stale earlier size."""
         import pbz.common as common

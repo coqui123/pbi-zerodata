@@ -18,6 +18,7 @@ sys.path.insert(0, SKILL)
 from pbz import common, style  # noqa: E402
 from pbz import tmdl  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+from tests.test_a11y_atomic import assert_recovery_failure  # noqa: E402
 
 MODEL = "model Model\n\tculture: en-US\n\n"
 DATABASE = "database\n\tcompatibilityLevel: 1400\n"
@@ -63,6 +64,27 @@ class StyleAtomicTests(unittest.TestCase):
         _write(os.path.join(base, "p1", "visuals", "v_next", "visual.json"),
                "{" if broken_visual else json.dumps(_visual("v_next")))
         return ws, project
+
+    # PKG-T4-03 T20-8
+    def test_style_failed_restoration_requires_recovery(self):
+        for canvas in (False, True):
+            for transport in ("api", "cli", "mcp"):
+                with self.subTest(canvas=canvas, transport=transport):
+                    ws, project = self._project()
+                    if canvas:
+                        targets = self._second_canvas_page(project)
+                        setting = "background.color=#123456"
+                        invoke = lambda: style.run_canvas(ws, project, all_=True, sets=[setting])
+                        argv, args = ["--canvas"], {"canvas": True}
+                    else:
+                        base = Path(project.mirror_report, "definition", "pages", "p1", "visuals")
+                        targets = {base / vid / "visual.json" for vid in ("v_ok", "v_next")}
+                        setting = "title.show=true"
+                        invoke = lambda: style.run(ws, project, page="Page", all_=True, sets=[setting])
+                        argv, args = ["Page"], {"page": "Page"}
+                    assert_recovery_failure(self, ws, targets, invoke, "style",
+                                            [*argv, "--all", "--set", setting],
+                                            {**args, "all": True, "set": [setting]}, transport)
 
     def test_later_write_rolls_back(self):
         ws, project = self._project()
