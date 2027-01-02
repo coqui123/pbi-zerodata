@@ -594,7 +594,7 @@ class RecoveryHonestyTests(unittest.TestCase):
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), second_editor)
         self.assertEqual(attempted.call_count, 1)
-            self.assertEqual(attempted.call_args.args[:2], (target, first_editor))
+        self.assertEqual(attempted.call_args.args[:2], (target, first_editor))
         remaining = [os.path.join(os.path.dirname(target), name)
                      for name in os.listdir(os.path.dirname(target))
                      if name.startswith(os.path.basename(target) + ".pbz-restore-")]
@@ -688,7 +688,7 @@ class RecoveryHonestyTests(unittest.TestCase):
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), first_editor)
         self.assertEqual(attempted.call_count, 1)
-            self.assertEqual(attempted.call_args.args[:2], (target, first_editor))
+        self.assertEqual(attempted.call_args.args[:2], (target, first_editor))
         remaining = [os.path.join(os.path.dirname(target), name)
                      for name in os.listdir(os.path.dirname(target))
                      if name.startswith(os.path.basename(target) + ".pbz-restore-")]
