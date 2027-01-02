@@ -1,3 +1,5 @@
+using System.Text.Json.Nodes;
+
 namespace PbzEngine;
 
 /// <summary>
@@ -12,6 +14,18 @@ namespace PbzEngine;
 /// </summary>
 public static class ProvenanceVerdict
 {
+    public static JsonObject PrivateDocument(DateTime capturedUtc, int limitHours, string? modelName, JsonArray records)
+    {
+        return new JsonObject
+        {
+            ["version"] = 2,
+            ["captured"] = capturedUtc.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+            ["max_age_hours"] = limitHours,
+            ["model"] = string.IsNullOrWhiteSpace(modelName) ? null : modelName,
+            ["partitions"] = records
+        };
+    }
+
     public static int MaxAgeLimit(int? maxAgeHours)
     {
         int limit = maxAgeHours ?? 24;

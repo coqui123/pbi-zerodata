@@ -169,7 +169,9 @@ Request `{"private_dir", "port", "max_age_hours": 24}`. `max_age_hours` is 1 to 
 Response `{"ok": true, "verb": "provenance", "refresh": "FRESH|STALE|UNKNOWN",
 "source_publication": "UNKNOWN", "coverage": "PARTIAL|COMPLETE",
 "note": "Refresh does not certify source publication. Raw timestamps remain in protected storage."}`.
-Partition refresh times stay in `private_dir\refresh-provenance.bin`. They are never printed.
+The private version 2 document in `private_dir\refresh-provenance.bin` records the applied
+`max_age_hours`, model name (null when unavailable), and per-partition refresh time, status,
+unknown reason, and normalized UTC refresh time. These details are never printed.
 
 ### `tmdl-validate`
 Request `{"private_dir", "folder": "<...>\\X.SemanticModel\\definition"}` (no port).

@@ -27,7 +27,7 @@ public static class Provenance
                     ["reason"] = reason, ["refreshed_utc"] = refreshedUtc });
             }
         }
-        var privateDoc = new JsonObject { ["version"] = 1, ["captured"] = now.ToString("O"), ["partitions"] = records };
+        var privateDoc = ProvenanceVerdict.PrivateDocument(now, limit, conn.Meta.DatabaseName, records);
         Vault.WriteProtected(Path.Combine(ctx.RequirePrivateDir(), "refresh-provenance.bin"), privateDoc.ToJsonString());
         var (refresh, coverage) = ProvenanceVerdict.Verdict(any, anyEmptyTable, stale, unknown);
         return Ctx.Ok("provenance", new JsonObject {
