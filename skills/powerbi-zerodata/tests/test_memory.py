@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
@@ -207,31 +208,31 @@ def probes_used(ws: Workspace) -> int:
     return probes
 
 
-def _saved_doc_problems(doc, project_name=None) -> list:
-    """Problems with a saved memory document under the suite's saved-file check.
-
-    The saved document's key set is exact: the closed body plus the five
-    metadata keys pbz/memory.py writes (verb, project, saved_at, mirror_rev,
-    disclosure). An additional or missing key is a problem, as are a wrong
-    verb or, when the caller supplies it, a wrong project name; the value
-    comparisons below are the suite's long-standing ones.
-    """
+# PKG-T4-04 T45-17
+def _saved_doc_problems(doc, project_name=None, disclosure="shape", body=FAKE_CLOSED) -> list:
+    """Check the exact closed body and metadata of a saved memory document."""
     problems = []
-    want_keys = set(FAKE_CLOSED) | {"verb", "project", "saved_at", "mirror_rev", "disclosure"}
+    want_keys = set(body) | {"verb", "project", "saved_at", "mirror_rev", "disclosure"}
     if set(doc) != want_keys:
         problems.append("saved document keys are not the exact saved set")
     if doc.get("verb") != "memory":
         problems.append("verb is not memory")
     if project_name is not None and doc.get("project") != project_name:
         problems.append("project is not the fixture project")
-    if {k: doc[k] for k in FAKE_CLOSED if k in doc} != FAKE_CLOSED:
+    if {k: doc[k] for k in body if k in doc} != body:
         problems.append("closed body differs on the compared subset")
-    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", doc.get("saved_at", "")):
+    try:
+        saved_at = doc.get("saved_at")
+        if not isinstance(saved_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", saved_at):
+            raise ValueError
+        datetime.fromisoformat(saved_at)
+    except ValueError:
         problems.append("saved_at is not an ISO second stamp")
-    if not re.fullmatch(r"m[0-9a-f]{12}", doc.get("mirror_rev") or ""):
+    mirror_rev = doc.get("mirror_rev")
+    if not isinstance(mirror_rev, str) or not re.fullmatch(r"m[0-9a-f]{12}", mirror_rev):
         problems.append("mirror_rev is not a mirror revision")
-    if doc.get("disclosure") != "shape":
-        problems.append("disclosure is not shape")
+    if doc.get("disclosure") != disclosure:
+        problems.append(f"disclosure is not {disclosure}")
     if numbers(doc):
         problems.append("saved document holds a number")
     return problems
@@ -513,7 +514,9 @@ def test_offline(tmp: Path) -> None:
         except PbzError as e:
             expect("wrapper: engine missing -> PbzError ENGINE_UNAVAILABLE", e.code == "ENGINE_UNAVAILABLE", {"code": e.code})
         engine_mod.ENGINE_EXE = real_exe
-        expect("wrapper: a failed engine call saves nothing", not saved_path.exists())
+        # PKG-T4-04 T45-17
+        expect("wrapper: a missing engine charges one probe and saves nothing",
+               probes_used(ws) == 1 and not saved_path.exists())
 
         memory.engine_call = fake_call
         out = memory.run(ws, project)
@@ -527,8 +530,12 @@ def test_offline(tmp: Path) -> None:
         saved_text = saved_path.read_text("utf-8")
         OUTPUTS.append(("saved", saved_text))
         doc = json.loads(saved_text)
+        # PKG-T4-04 T45-17
+        problems = _saved_doc_problems(doc, project.name)
         expect("saved file: closed body plus saved_at, mirror_rev and disclosure; no numbers",
-               not _saved_doc_problems(doc, project.name), _saved_doc_problems(doc, project.name) or doc)
+               not problems, problems)
+        expect("saved file: mirror revision matches the current mirror",
+               doc["mirror_rev"] == memory._rev(ws, project), doc["mirror_rev"])
         # PKG-T1-12 (T45-2): the offline wrapper result and the raw saved-file
         # text belong in the canary scan set, with their actual payloads, like
         # the live path registers them.
@@ -537,15 +544,34 @@ def test_offline(tmp: Path) -> None:
                [label for label, _text in OUTPUTS])
         expect("offline outputs: the saved file text is registered for the canary scan",
                ("saved", saved_text) in OUTPUTS, [label for label, _text in OUTPUTS])
-        # PKG-T1-12 (T45-2): the saved-document check must not wave through a
-        # document carrying an extra arbitrary field.
-        tampered = dict(doc)
-        tampered["note"] = "an arbitrary string the check must not wave through"
-        expect("saved file: an extra arbitrary field is rejected by the saved-document check",
-               bool(_saved_doc_problems(tampered)), _saved_doc_problems(tampered))
+        # PKG-T4-04 T45-17
+        key_problem = "saved document keys are not the exact saved set"
+        body_problem = "closed body differs on the compared subset"
+        for label, tamper, expected in (
+            ("extra key", lambda d: d.update(note="unexpected"), [key_problem]),
+            ("missing key", lambda d: d.pop("model"), [key_problem, body_problem]),
+            ("wrong verb", lambda d: d.update(verb="describe"), ["verb is not memory"]),
+            ("wrong project", lambda d: d.update(project="Other"), ["project is not the fixture project"]),
+            ("changed body", lambda d: d["model"].update(size_band="<1 MiB"), [body_problem]),
+            ("impossible saved_at", lambda d: d.update(saved_at="2026-02-30T00:00:00"),
+             ["saved_at is not an ISO second stamp"]),
+            ("malformed mirror_rev", lambda d: d.update(mirror_rev="m-not-a-revision"),
+             ["mirror_rev is not a mirror revision"]),
+            ("wrong disclosure", lambda d: d.update(disclosure="strict"), ["disclosure is not shape"]),
+            ("numeric value", lambda d: d.update(saved_at=42),
+             ["saved_at is not an ISO second stamp", "saved document holds a number"]),
+        ):
+            tampered = copy.deepcopy(doc)
+            tamper(tampered)
+            problems = _saved_doc_problems(tampered, project.name)
+            expect(f"saved file: rejects {label}", problems == expected, problems)
         loaded = memory.load(ws, project)
-        expect("load: fresh result is not stale", loaded and loaded.get("stale") is False
-               and {k: loaded[k] for k in FAKE_CLOSED} == FAKE_CLOSED, loaded)
+        expected_load = {
+            "verb": "memory", "project": project.name, "disclosure": "shape", **FAKE_CLOSED,
+            "saved_at": doc["saved_at"], "mirror_rev": doc["mirror_rev"],
+            "stale": False, "saved": ".pbz/memory.json",
+        }
+        expect("load: exact fresh saved result", loaded == expected_load, loaded)
         mdef = Path(project.mirror_model) / "definition"
         mdef.mkdir(parents=True, exist_ok=True)
         (mdef / "model.tmdl").write_text("model Model\n", "utf-8")
@@ -597,13 +623,9 @@ def test_offline(tmp: Path) -> None:
         expect("wrapper strict: bad_bands finds no invalid band in the returned result", not bad_bands(strict_out),
                bad_bands(strict_out))
         strict_doc = json.loads(saved_path.read_text("utf-8"))
-        expect("saved file strict: records strict disclosure", strict_doc.get("disclosure") == "strict",
-               strict_doc.get("disclosure"))
-        expect("saved file strict: holds the closed body with every band stripped",
-               {k: strict_doc.get(k) for k in expected_body} == expected_body, strict_doc)
-        expect("saved file strict: keys are exactly the band-free body plus saved metadata",
-               set(strict_doc) == set(expected_body) | {"verb", "project", "saved_at", "mirror_rev", "disclosure"},
-               sorted(strict_doc))
+        # PKG-T4-04 T45-17
+        problems = _saved_doc_problems(strict_doc, project.name, disclosure="strict", body=expected_body)
+        expect("saved file strict: exact band-free body and valid strict metadata", not problems, problems)
         expect("saved file strict: bad_bands finds no invalid band in the saved file", not bad_bands(strict_doc),
                bad_bands(strict_doc))
         # Round 17: present unusable policy fails closed at load (REFUSED), not silent strict.
@@ -624,15 +646,31 @@ def test_offline(tmp: Path) -> None:
         saved_path.write_text("{not json", "utf-8")
         expect("load: corrupt file -> None", memory.load(ws, project) is None)
 
-        # budget: each run is one probe; a spent budget answers BUDGET without calling the engine
+        # PKG-T4-04 T45-17
         ws2 = fixture_copy(tmp, "ws2")
+        project2 = ws2.project()
         write_policy(ws2, {"budgets": {"probes_per_day": 1}})
         n = len(calls)
-        first = memory.run(ws2, ws2.project())
-        second = memory.run(ws2, ws2.project())
-        expect("budget: one run per probe unit, then BUDGET with no engine call",
-               first.get("saved") and second.get("status") == "BUDGET" and len(calls) == n + 1 and probes_used(ws2) == 1,
-               {"second": second, "calls": len(calls) - n})
+        first = memory.run(ws2, project2)
+        expected_first = {"verb": "memory", "project": project2.name, **FAKE_CLOSED,
+                          "saved": ".pbz/memory.json"}
+        expect("budget: first response is the exact saved shape result", first == expected_first, first)
+        budget_path = Path(ws2.pbz_dir) / "memory.json"
+        saved_bytes = budget_path.read_bytes()
+        budget_doc = json.loads(saved_bytes)
+        second = memory.run(ws2, project2)
+        expect("budget: second response is the exact refusal",
+               second == {"verb": "memory", "status": "BUDGET",
+                          "note": "daily probe budget reached; the user can reset it"}, second)
+        expect("budget: both runs total one engine call and one probe",
+               len(calls) == n + 1 and probes_used(ws2) == 1,
+               {"calls": len(calls) - n, "probes": probes_used(ws2)})
+        expect("budget: refusal preserves the saved bytes", budget_path.read_bytes() == saved_bytes)
+        loaded = memory.load(ws2, project2)
+        expect("budget: load still returns the first result and is not stale",
+               loaded == {**expected_first, "disclosure": "shape", "stale": False,
+                          "saved_at": budget_doc["saved_at"], "mirror_rev": budget_doc["mirror_rev"]},
+               loaded)
     finally:
         desktop.require_port, memory.engine_call, engine_mod.ENGINE_EXE = real_port, real_call, real_exe
 
