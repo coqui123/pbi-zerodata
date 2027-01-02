@@ -1012,6 +1012,30 @@ long Allocated(Action run)
     Check("E10-4 rejects an unspecified clock kind", rejectedUnspecifiedNow);
 }
 
+// PKG-T4-05 E10-3: Private provenance document shape and model normalization.
+{
+    var capturedUtc = new DateTime(2027, 1, 2, 12, 0, 0, DateTimeKind.Utc);
+    var records = new JsonArray(new JsonObject { ["partition"] = "SyntheticPartition" });
+    var expectedRecords = records.DeepClone();
+    JsonObject doc = ProvenanceVerdict.PrivateDocument(capturedUtc, 24, "SyntheticModel", records);
+
+    Check("E10-3 document has exactly the expected keys",
+        new HashSet<string>(doc.Select(field => field.Key), StringComparer.Ordinal)
+            .SetEquals(new[] { "version", "captured", "max_age_hours", "model", "partitions" }));
+    Check("E10-3 document version is 2", doc["version"]?.GetValue<int>() == 2);
+    Check("E10-3 document capture time uses round-trip UTC format",
+        doc["captured"]?.GetValue<string>() == "2027-01-02T12:00:00.0000000Z");
+    Check("E10-3 document maximum age is 24 hours", doc["max_age_hours"]?.GetValue<int>() == 24);
+    Check("E10-3 document preserves the model name", doc["model"]?.GetValue<string>() == "SyntheticModel");
+    Check("E10-3 document preserves the partition records", JsonNode.DeepEquals(doc["partitions"], expectedRecords));
+
+    foreach (var (label, modelName) in new (string, string?)[] { ("null", null), ("whitespace", "  "), ("empty", "") })
+    {
+        var unnamed = ProvenanceVerdict.PrivateDocument(capturedUtc, 24, modelName, (JsonArray)expectedRecords.DeepClone());
+        Check($"E10-3 {label} model name yields an explicit null", unnamed.ContainsKey("model") && unnamed["model"] is null);
+    }
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
