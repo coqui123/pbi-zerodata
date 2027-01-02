@@ -82,9 +82,13 @@ class ProbeChecksTests(unittest.TestCase):
 
     def test_probe_propagates_unavailable_desktop(self):
         project = SimpleNamespace(mirror_model="mirror/Canary.SemanticModel")
+        model = SimpleNamespace(tables={
+            "Sales": SimpleNamespace(name="Sales", columns={"Amount": SimpleNamespace(name="Amount")}),
+        })
         unavailable = PbzError("ENGINE_UNAVAILABLE", "open the project in Desktop first")
         with patch.object(checks.policy_mod, "load", return_value={}), \
                 patch.object(checks, "spend", return_value=True), \
+                patch.object(checks.tmdl, "load_model", return_value=model), \
                 patch.object(checks.desktop, "require_port", side_effect=unavailable), \
                 patch.object(checks, "engine_call") as called:
             with self.assertRaises(PbzError) as caught:
