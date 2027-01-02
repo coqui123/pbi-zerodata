@@ -229,7 +229,9 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                       patch.object(common.os, "remove", side_effect=restore)):
                     with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                         self.commit()
-                self.assertIn(f"{self.target.parent}:directory cleanup failed", caught.exception.detail)
+                self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
+                self.assertNotIn(str(self.target.parent), caught.exception.detail)
+                self.assertIsNone(caught.exception.__cause__)
                 self.assertEqual(list(self.target.parent.iterdir()), [])
                 self.target.parent.rmdir()
                 self.target.parent.parent.rmdir()
@@ -256,7 +258,9 @@ class CommitBytesDirectoryTests(unittest.TestCase):
         with patch.object(common.os, "remove", side_effect=restore):
             with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                 self.commit()
-        self.assertIn(f"{self.target.parent}:directory cleanup failed", caught.exception.detail)
+        self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
+        self.assertNotIn(str(self.target.parent), caught.exception.detail)
+        self.assertIsNone(caught.exception.__cause__)
         self.assertTrue(external_candidate.is_dir())
         self.assertEqual(list(external_candidate.iterdir()), [])
         self.assertFalse((saved_root / self.target.relative_to(self.root)).exists())
@@ -274,8 +278,9 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                     self.assertEqual(caught.exception.detail, "commit rolled back incompletely")
                     self.assertIsNone(caught.exception.__cause__)
                 else:
-                    self.assertIn(str(self.target.parent), caught.exception.detail)
-                    self.assertIs(caught.exception.__cause__, self.failure)
+                    self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
+                    self.assertNotIn(str(self.target.parent), caught.exception.detail)
+                    self.assertIsNone(caught.exception.__cause__)
                 self.assertEqual(list(self.target.parent.iterdir()), [])
                 self.target.parent.rmdir()
                 self.target.parent.parent.rmdir()
@@ -308,10 +313,12 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                 common.os, "rmdir", side_effect=reject_cleanup):
             with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                 self.commit(ops)
+        self.assertEqual(caught.exception.detail,
+                         "commit rolled back incompletely (14 rollback failure(s))")
         for path in existing:
-            self.assertIn(f"{path}:PermissionError", caught.exception.detail)
-        self.assertIn(f"{self.target.parent}:directory cleanup failed", caught.exception.detail)
-        self.assertIs(caught.exception.__cause__, self.failure)
+            self.assertNotIn(str(path), caught.exception.detail)
+        self.assertNotIn("PermissionError", caught.exception.detail)
+        self.assertIsNone(caught.exception.__cause__)
         self.assertFalse(other.parent.exists())
         self.assertEqual(list(self.target.parent.iterdir()), [])
 
@@ -350,10 +357,14 @@ class CommitBytesDirectoryTests(unittest.TestCase):
                 with patch.object(common, "_commit_dir_stat", side_effect=fail_probe):
                     with self.assertRaisesRegex(PbzError, f"^{code}:") as caught:
                         self.commit([("write_bytes", str(self.target), b"after")])
-                self.assertIs(caught.exception.__cause__, error)
+                if leave_foreign:
+                    self.assertIsNone(caught.exception.__cause__)
+                else:
+                    self.assertIs(caught.exception.__cause__, error)
                 self.assertFalse(self.target.parent.exists())
                 if leave_foreign:
-                    self.assertIn(str(parent), caught.exception.detail)
+                    self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
+                    self.assertNotIn(str(parent), caught.exception.detail)
                     self.assertEqual((parent / "foreign").read_bytes(), b"foreign")
                 else:
                     self.assertEqual(list(self.root.iterdir()), [])
@@ -375,8 +386,9 @@ class CommitBytesDirectoryTests(unittest.TestCase):
               patch.object(common, "_commit_dir_stat", side_effect=fail_probe)):
             with self.assertRaisesRegex(PbzError, "^RECOVERY_REQUIRED:") as caught:
                 self.commit([("write", str(self.target), "after")])
-        self.assertIs(caught.exception.__cause__, self.failure)
-        self.assertIn(str(foreign.parent), caught.exception.detail)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertRegex(caught.exception.detail, r"^commit rolled back incompletely \(\d+ rollback failure\(s\)\)$")
+        self.assertNotIn(str(foreign.parent), caught.exception.detail)
         self.assertEqual(list(foreign.parent.iterdir()), [foreign])
 
 

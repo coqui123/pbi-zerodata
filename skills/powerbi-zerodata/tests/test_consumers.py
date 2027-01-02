@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unittest
 import zipfile
 from unittest.mock import patch
 
@@ -641,7 +642,23 @@ def run(audit, check) -> None:
     why = guard.check_write(reg_path, "Write", {"file_path": reg_path, "content": "{}"}, guard.norm(gw))
     check(why == "consumers", f"guard let an agent edit the consumer registry: {shown(why)}")
 
-    # ---------------------------------------------------------------- discovery (connection parts only)
+    check_connection_parts_only(ws, project, files, keep, check)
+    audit.assert_no_canaries("discovery registration")
+
+    # ---------------------------------------------------------------- canaries
+    audit.assert_no_canaries("final aggregate")
+    blobs = [json.dumps(audit.outputs, ensure_ascii=False)]
+    for base in (os.path.join(ws.private, consumers.CACHE), os.path.join(root, ".pbz"), ws.mirror):
+        for cur, _d, fs in os.walk(base):
+            for fn in fs:
+                with open(os.path.join(cur, fn), encoding="utf-8", errors="replace") as h:
+                    blobs.append(h.read())
+    text = "\n".join(blobs)
+    for i, c in enumerate(CANARIES):
+        check(c not in text, f"canary #{i} leaked in final aggregate")
+
+
+def check_connection_parts_only(ws, project, files, keep, check):
     share = os.path.join(files, "share")
     os.makedirs(os.path.join(share, "sub"))
     os.makedirs(os.path.join(share, "pbz-workspace"))
@@ -663,28 +680,61 @@ def run(audit, check) -> None:
                 f"</DataSources><DataSets><DataSet Name='a'><Query><CommandText>{Q} VALUES('Sales'[Region])</CommandText>"
                 "</Query></DataSet></DataSets></Report>")
     make_thin_pbir(os.path.join(share, "git"))
-    d = keep(consumers.discover(ws, project, share))
+    prohibited = {"xl/worksheets/sheet1.xml", "xl/sharedStrings.xml",
+                  "xl/pivotCache/pivotCacheRecords1.xml", "DataModel"}
+    open_member = zipfile.ZipFile.open
+
+    def discover_connections_only():
+        opened = []
+
+        def checked_open(archive, member, *args, **kwargs):
+            name = member.filename if isinstance(member, zipfile.ZipInfo) else member
+            opened.append(name)
+            if name in prohibited:
+                raise AssertionError("discovery opened a data-bearing archive member")
+            return open_member(archive, member, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, "open", checked_open):
+            result = consumers.discover(ws, project, share)
+        check({"xl/connections.xml", "Connections"} <= set(opened), "discovery archive spy was bypassed")
+        check(not prohibited.intersection(opened), f"discovery opened data members: {prohibited.intersection(opened)}")
+        return result
+
+    d = keep(discover_connections_only())
     cands = {c["path"]: c["match"] for c in d["candidates"]}
     check(cands == {"Team pack.xlsx": "model name", "sub/paged2.rdl": "model name", "git/Thin.Report": "model name",
                     "sub/byid.pbix": "dataset id (unverified)"} and d["other"] == 1, f"discover: {shown(d)}")
     d = keep(consumers.discover(ws, project, share, add_matches=True))
     check(len(d.get("added", [])) == 3, f"discover --register: {shown(d)}")
-    audit.assert_no_canaries("discovery registration")
-    d = keep(consumers.discover(ws, project, share))
+    d = keep(discover_connections_only())
     check(all(c.get("registered") for c in d["candidates"] if c["match"] == "model name") and "added" not in d,
           f"rediscover: {shown(d)}")
 
-    # ---------------------------------------------------------------- canaries
-    audit.assert_no_canaries("final aggregate")
-    blobs = [json.dumps(audit.outputs, ensure_ascii=False)]
-    for base in (os.path.join(ws.private, consumers.CACHE), os.path.join(root, ".pbz"), ws.mirror):
-        for cur, _d, fs in os.walk(base):
-            for fn in fs:
-                with open(os.path.join(cur, fn), encoding="utf-8", errors="replace") as h:
-                    blobs.append(h.read())
-    text = "\n".join(blobs)
-    for i, c in enumerate(CANARIES):
-        check(c not in text, f"canary #{i} leaked in final aggregate")
+
+
+class ConsumerDiscoveryTests(unittest.TestCase):
+    # PKG-T4-03 T40-9
+    def test_discovery_opens_connection_parts_only(self):
+        def check(condition, message):
+            self.assertTrue(condition, message)
+
+        with tempfile.TemporaryDirectory(prefix="pbzcons-discover-") as tmp:
+            root = os.path.join(tmp, "ws")
+            test_parity.build(root)
+            ws = common.Workspace(root)
+            ws.private = os.path.join(tmp, "private")
+            project = ws.project()
+            audit = CanaryAudit(check)
+            audit.ws = ws
+
+            def keep(result):
+                audit.keep(result)
+                audit.assert_no_canaries("discovery")
+                return result
+
+            with audit.capture():
+                keep(mirror.pull(ws, project))
+                check_connection_parts_only(ws, project, tmp, keep, check)
 
 
 def check_rdl_references(check) -> None:
@@ -754,4 +804,8 @@ class MonolithHygieneProbeTests(__import__("unittest").TestCase):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    status = main()
+    if status == 0:
+        coverage = unittest.defaultTestLoader.loadTestsFromTestCase(ConsumerDiscoveryTests)
+        status = int(not unittest.TextTestRunner().run(coverage).wasSuccessful())
+    raise SystemExit(status)

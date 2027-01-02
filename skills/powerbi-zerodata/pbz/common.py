@@ -1078,10 +1078,8 @@ def commit_bytes(ops: list[tuple], *, private: bool = False, root: str | None = 
         if restore_fail:
             if private:
                 raise PbzError("RECOVERY_REQUIRED", "commit rolled back incompletely") from None
-            # Preserve the existing file-only limit without hiding cleanup failures.
-            details = restore_fail if len(restore_fail) > file_failures else restore_fail[:12]
             raise PbzError("RECOVERY_REQUIRED",
-                           "commit rolled back incompletely: " + ", ".join(details)) from first
+                           f"commit rolled back incompletely ({len(restore_fail)} rollback failure(s))") from None
         if isinstance(first, PbzError):
             raise first
         if private:
