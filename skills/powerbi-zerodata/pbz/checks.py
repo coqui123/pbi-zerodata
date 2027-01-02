@@ -832,6 +832,8 @@ def probe(ws, project, table: str, columns: list[str] | None) -> dict:
         return {"verb": "probe", "status": "BUDGET", "note": "daily probe budget reached; the user can reset it"}
     req = {"private_dir": ws.private, "port": port, "table": table, "disclosure": pol.get("disclosure", "shape")}
     req["columns"] = columns or known
+    if matched is not None:
+        req["table"] = matched.name
     res = engine_call("probe", req, timeout=300)
     if not res.get("ok"):
         raise PbzError(_class_of(res.get("class"), _PY_CLASS) or "ENGINE_UNAVAILABLE")

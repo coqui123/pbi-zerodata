@@ -288,9 +288,11 @@ jobs:
           echo "reference job result: ${{ needs.reference.result }}"
           echo "shard job result: ${{ needs.shard.result }}"
       - name: Equivalence check (serial)
+        id: equivalence_serial
         if: inputs.mode == 'serial'
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --serial-only evidence
       - name: Equivalence check (sharded)
+        id: equivalence_sharded
         if: inputs.mode == 'sharded' && needs.setup.result == 'success' && needs.shard.result == 'success'
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --shards-only --expected-shards ${{ needs.setup.outputs.shard_count }} evidence
       - name: Reject unsuccessful shard setup
@@ -312,3 +314,55 @@ jobs:
             echo "shard job result: ${{ needs.shard.result }}" >&2
             exit 1
           fi
+      - name: Write shadow summary
+        if: always()
+        continue-on-error: true
+        shell: bash
+        env:
+          SHADOW_MODE: ${{ inputs.mode }}
+          REFERENCE_RESULT: ${{ needs.reference.result }}
+          SHARD_RESULT: ${{ needs.shard.result }}
+          SERIAL_EQUIVALENCE: ${{ steps.equivalence_serial.outcome }}
+          SHARDED_EQUIVALENCE: ${{ steps.equivalence_sharded.outcome }}
+        run: |
+          python - <<'PYTHON'
+          import json
+          import math
+          import os
+          from pathlib import Path
+
+          def duration(path):
+              try:
+                  rows = json.loads(path.read_text(encoding="utf-8"))["executed"]
+                  seconds = [row["seconds"] for row in rows]
+                  if seconds and all(type(value) in (int, float) and math.isfinite(value)
+                                     and value >= 0 for value in seconds):
+                      return f"{sum(seconds):.2f} s"
+              except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                  pass
+              return "Unavailable"
+
+          mode = os.environ["SHADOW_MODE"]
+          equivalence = os.environ[{
+              "serial": "SERIAL_EQUIVALENCE",
+              "sharded": "SHARDED_EQUIVALENCE",
+          }[mode]]
+          evidence = Path("evidence")
+          lines = [
+              f"## Offline shadow ({mode})",
+              "",
+              f"- Reference job: {os.environ['REFERENCE_RESULT']}",
+              f"- Shard job: {os.environ['SHARD_RESULT']}",
+              f"- Equivalence: {equivalence}",
+              "",
+              "| Evidence | Sum of suite durations |",
+              "| --- | ---: |",
+          ]
+          reports = ("serial",) if mode == "serial" else ("shard-0", "shard-1")
+          for report in reports:
+              artifact = "reference" if report == "serial" else report
+              elapsed = duration(evidence / artifact / f"{report}.json")
+              lines.append(f"| {report} | {elapsed} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          PYTHON

@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
+import socket
+import subprocess
+import urllib.request
 import shutil
 import sys
 import tempfile
 import unittest
+import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,11 +20,94 @@ SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.dirname(__file__))
 
-from pbz import deps, tmdl, usage
+from pbz import deps, desktop, engine, tmdl, usage
 from _harness_support import mini_project, mini_sales_path  # noqa: E402
 
 
+@contextmanager
+def _offline_guard(case, *, expected_blocked=(), expected_allowed=()):
+    blocked, allowed = [], []
+    real_popen, real_run = subprocess.Popen, subprocess.run
+    inside_run = False
+    # Pin both launch paths to existing fixture files so existence checks
+    # cannot bypass the launch boundary.
+    fixture = Path(__file__).resolve().parent / "fixture" / "Canary.SemanticModel" / "definition"
+    engine_exe, bridge = fixture / "model.tmdl", fixture / "database.tmdl"
+    case.assertTrue(engine_exe.is_file())
+    case.assertTrue(bridge.is_file())
+
+    def deny(symbol):
+        def blocked_call(*args, **kwargs):
+            blocked.append(symbol)
+            raise AssertionError(f"offline scenario called {symbol}")
+        return blocked_call
+
+    def guard_process(symbol, real):
+        def invoke(*args, **kwargs):
+            nonlocal inside_run
+            command = args[0] if args else kwargs["args"]
+            argv = (command,) if isinstance(command, (str, bytes, os.PathLike)) else tuple(command)
+            executable = kwargs.get("executable") or argv[0]
+            exe = os.path.normcase(os.path.abspath(os.fsdecode(executable)))
+            shell = ntpath.basename(os.fsdecode(executable)).lower()
+            is_probe = (shell in {"pwsh", "pwsh.exe", "powershell", "powershell.exe"}
+                        and any(os.fsdecode(arg).lower() == "-noprofile" for arg in argv[1:]))
+            if exe in {os.path.normcase(str(engine_exe)), os.path.normcase(str(bridge))} or is_probe:
+                deny(symbol)()
+            nested = inside_run
+            if not nested:
+                allowed.append((symbol, argv))
+            inside_run = nested or symbol == "subprocess.run"
+            try:
+                return real(*args, **kwargs)
+            finally:
+                inside_run = nested
+        return invoke
+
+    try:
+        with patch.object(engine, "ENGINE_EXE", engine_exe), patch.object(desktop, "BRIDGE", str(bridge)), \
+                patch.object(subprocess, "Popen", guard_process("subprocess.Popen", real_popen)), \
+                patch.object(subprocess, "run", guard_process("subprocess.run", real_run)), \
+                patch.object(urllib.request, "urlopen", deny("urllib.request.urlopen")), \
+                patch.object(urllib.request, "build_opener", deny("urllib.request.build_opener")), \
+                patch.object(socket, "create_connection", deny("socket.create_connection")):
+            yield
+    finally:
+        case.assertEqual(blocked, list(expected_blocked))
+        case.assertEqual(allowed, list(expected_allowed))
+
+
+class OfflineGuardTests(unittest.TestCase):
+    def test_guard_blocks_all_five_boundaries(self):
+        controls = {
+            "subprocess.Popen": lambda: subprocess.Popen([engine.ENGINE_EXE]),
+            "subprocess.run": lambda: subprocess.run([desktop.BRIDGE]),
+            "urllib.request.urlopen": lambda: urllib.request.urlopen("https://example.invalid"),
+            "urllib.request.build_opener": lambda: urllib.request.build_opener(),
+            "socket.create_connection": lambda: socket.create_connection(("example.invalid", 443)),
+        }
+        for symbol, invoke in controls.items():
+            with self.subTest(symbol=symbol), _offline_guard(self, expected_blocked=(symbol,)):
+                with self.assertRaisesRegex(AssertionError, "offline scenario called"):
+                    invoke()
+
+    def test_guard_blocks_powershell_probe(self):
+        for symbol, launch in (("subprocess.Popen", "Popen"), ("subprocess.run", "run")):
+            with self.subTest(symbol=symbol), _offline_guard(self, expected_blocked=(symbol,)):
+                with self.assertRaisesRegex(AssertionError, "offline scenario called"):
+                    getattr(subprocess, launch)(["powershell.exe", "-NoProfile", "-Command", "exit"])
+
+    def test_guard_allows_unrelated_subprocess_once(self):
+        argv = (sys.executable, "-c", "print('synthetic control')")
+        with _offline_guard(self, expected_allowed=(("subprocess.run", argv),)):
+            result = subprocess.run(argv, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, "synthetic control\n")
+
+
 class UsageBindingsTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(_offline_guard(self))
+
     def _project(self, **kwargs):
         return mini_project(self, **kwargs)
 
@@ -199,20 +288,21 @@ class ReportMeasureLinkTests(unittest.TestCase):
         self.assertIn(self.rm('Sales', 'Solo'), self.g.usages)
 
     def test_parity_fixture_states_unchanged(self):
-        import test_parity
-        from pbz import common, mirror
-        tmp = tempfile.mkdtemp(prefix='pbzusage-parity-')
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        root = os.path.join(tmp, 'ws')
-        test_parity.build(root)
-        ws = common.Workspace(root)
-        ws.private = os.path.join(tmp, 'private')
-        project = ws.project()
-        mirror.pull(ws, project)
-        g = usage.build(ws, project)
-        st = {g.label(k) + ('@' + o.table if o.kind == 'measure' else ''): g.state[k] for k, o in g.objects.items()}
-        self.assertEqual({k: st.get(k) for k in ('[Report Margin]', '[Dead RM]', '[Total Sales]@Sales')},
-                         {'[Report Margin]': 'used', '[Dead RM]': 'unused', '[Total Sales]@Sales': 'used'})
+        with _offline_guard(self):
+            import test_parity
+            from pbz import common, mirror
+            tmp = tempfile.mkdtemp(prefix='pbzusage-parity-')
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+            root = os.path.join(tmp, 'ws')
+            test_parity.build(root)
+            ws = common.Workspace(root)
+            ws.private = os.path.join(tmp, 'private')
+            project = ws.project()
+            mirror.pull(ws, project)
+            g = usage.build(ws, project)
+            st = {g.label(k) + ('@' + o.table if o.kind == 'measure' else ''): g.state[k] for k, o in g.objects.items()}
+            self.assertEqual({k: st.get(k) for k in ('[Report Margin]', '[Dead RM]', '[Total Sales]@Sales')},
+                             {'[Report Margin]': 'used', '[Dead RM]': 'unused', '[Total Sales]@Sales': 'used'})
 
 
 DEAD_CHAIN = {'tables/T.tmdl': 'table T\n\tmeasure M = 1\n\tmeasure D = [M]\n'}

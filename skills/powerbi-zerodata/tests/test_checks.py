@@ -20,11 +20,17 @@ class ProbeChecksTests(unittest.TestCase):
     def test_default_columns_use_exact_then_casefold_match(self):
         ws = SimpleNamespace(private="private")
         project = SimpleNamespace(mirror_model="mirror/Canary.SemanticModel")
-        table = SimpleNamespace(name="Sales", columns={"Amount": SimpleNamespace(name="Amount")})
-        other = SimpleNamespace(name="SALES", columns={"Other": SimpleNamespace(name="Other")})
-        model = SimpleNamespace(tables={"Sales": table, "SALES": other})
+        def table(name, *columns):
+            return SimpleNamespace(name=name, columns={c: SimpleNamespace(name=c) for c in columns})
+
+        model = SimpleNamespace(tables={
+            "SalesArchive": table("SalesArchive", "Archived"),
+            "Sales": table("Sales", "Amount", "Units", "Cost"),
+            "SALES": table("SALES", "Other", "Channel"),
+        })
         def call(verb, req, timeout):
             response = {"ok": True, "verb": "probe", "table": req["table"],
+                        "extra_field": "synthetic sentinel",
                         "columns": [{"column": c, "type": "double", "has_blanks": True} for c in req["columns"]]}
             return engine._project(verb, response, req)
         with patch.object(checks.policy_mod, "load", return_value={"disclosure": "strict"}), \
@@ -32,16 +38,59 @@ class ProbeChecksTests(unittest.TestCase):
                 patch.object(checks.desktop, "require_port", return_value=1234), \
                 patch.object(checks.tmdl, "load_model", return_value=model), \
                 patch.object(checks, "engine_call", side_effect=call) as called:
-            for name, column in (("sales", "Amount"), ("SALES", "Other")):
-                out = checks.probe(ws, project, name, None)
-                self.assertEqual(out["columns"], [{"column": column, "type": "double", "has_blanks": True}])
-                self.assertEqual(called.call_args.args[1]["disclosure"], "strict")
+            for name, requested, resolved, columns in (
+                ("sales", None, "Sales", ["Amount", "Units", "Cost"]),
+                ("SALES", None, "SALES", ["Other", "Channel"]),
+                ("Sales", ["Cost", "Amount"], "Sales", ["Cost", "Amount"]),
+            ):
+                with self.subTest(name=name, requested=requested):
+                    out = checks.probe(ws, project, name, requested)
+                    called.assert_called_with("probe", {
+                        "private_dir": ws.private, "port": 1234, "table": resolved,
+                        "disclosure": "strict", "columns": columns,
+                    }, timeout=300)
+                    self.assertEqual(out["columns"], [
+                        {"column": c, "type": "double", "has_blanks": True} for c in columns])
+                    self.assertNotIn("extra_field", out)
+
             before = called.call_count
-            with self.assertRaises(PbzError) as caught:
-                checks.probe(ws, project, "unknown", None)
-            self.assertEqual(caught.exception.code, "NOT_FOUND")
+            for name in ("Sale", "unknown"):
+                with self.subTest(name=name):
+                    with self.assertRaises(PbzError) as caught:
+                        checks.probe(ws, project, name, None)
+                    self.assertEqual(caught.exception.code, "NOT_FOUND")
             self.assertEqual(called.call_count, before)
-            self.assertEqual(checks.probe(ws, project, "unknown", ["Explicit"])["columns"][0]["column"], "Explicit")
+            out = checks.probe(ws, project, "unknown", ["Explicit"])
+            called.assert_called_with("probe", {
+                "private_dir": ws.private, "port": 1234, "table": "unknown",
+                "disclosure": "strict", "columns": ["Explicit"],
+            }, timeout=300)
+            self.assertEqual(out["table"], "unknown")
+            self.assertEqual(out["columns"][0]["column"], "Explicit")
+
+    def test_probe_propagates_engine_error(self):
+        ws = SimpleNamespace(private="private")
+        project = SimpleNamespace(mirror_model="mirror/Canary.SemanticModel")
+        with patch.object(checks.policy_mod, "load", return_value={}), \
+                patch.object(checks, "spend", return_value=True), \
+                patch.object(checks.desktop, "require_port", return_value=1234), \
+                patch.object(checks.tmdl, "load_model", return_value=SimpleNamespace(tables={})), \
+                patch.object(checks, "engine_call", return_value={"ok": False, "class": "REFUSED"}):
+            with self.assertRaises(PbzError) as caught:
+                checks.probe(ws, project, "Sales", ["Amount"])
+            self.assertEqual(caught.exception.code, "REFUSED")
+
+    def test_probe_propagates_unavailable_desktop(self):
+        project = SimpleNamespace(mirror_model="mirror/Canary.SemanticModel")
+        unavailable = PbzError("ENGINE_UNAVAILABLE", "open the project in Desktop first")
+        with patch.object(checks.policy_mod, "load", return_value={}), \
+                patch.object(checks, "spend", return_value=True), \
+                patch.object(checks.desktop, "require_port", side_effect=unavailable), \
+                patch.object(checks, "engine_call") as called:
+            with self.assertRaises(PbzError) as caught:
+                checks.probe(SimpleNamespace(private="private"), project, "Sales", ["Amount"])
+            self.assertIs(caught.exception, unavailable)
+            called.assert_not_called()
 
 
 class AdapterVerdictTests(unittest.TestCase):
