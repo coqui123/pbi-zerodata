@@ -1187,14 +1187,9 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
         scan_failed = False
         normalized_prefix = os.path.normcase(prefix)
         try:
-            try:
-                entries = os.scandir(parent)
-            except FileNotFoundError:
-                pass
-            else:
-                with entries as iterator:
-                    artifacts = [item.name for item in iterator
-                                 if os.path.normcase(item.name).startswith(normalized_prefix)]
+            with os.scandir(parent) as iterator:
+                artifacts = [item.name for item in iterator
+                             if os.path.normcase(item.name).startswith(normalized_prefix)]
         except OSError:
             artifacts = []
             scan_failed = True

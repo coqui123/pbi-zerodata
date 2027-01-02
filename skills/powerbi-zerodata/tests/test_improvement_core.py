@@ -546,6 +546,9 @@ class TransactionTests(unittest.TestCase):
     def test_recovery_fails_closed_when_scandir_open_is_denied(self):
         self._assert_recovery_preserves_artifact_on_scan_error(PermissionError(), during_open=True)
 
+    def test_recovery_fails_closed_when_scandir_open_loses_parent(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(FileNotFoundError(), during_open=True)
+
     def test_recovery_fails_closed_when_scandir_iteration_is_denied(self):
         self._assert_recovery_preserves_artifact_on_scan_error(PermissionError())
 
