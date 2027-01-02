@@ -837,7 +837,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(events[0][2]['outcome'],'INCOMPLETE')
 
     def test_review_retains_independent_scopes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(evidence.dpapi, 'load_key', return_value=b'x' * 32):
             private=os.path.join(tmp,'private')
             os.makedirs(private,exist_ok=True)
             ws=SimpleNamespace(root=tmp,private=private,pbz_dir=os.path.join(tmp,'.pbz'),mirror=os.path.join(tmp,'pbz-workspace'))
@@ -854,6 +855,18 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(row['status'],'CURRENT')
                 self.assertEqual(next(i for i in row['items'] if i['scope']=='check:one')['summary']['status'],'PASS')
                 self.assertTrue(Path(ws.mirror,'REVIEW.md').exists())
+                # PKG-T4-04 T31-7
+                items = [(i['scope'], i['verb'], i['status'], i['summary']) for i in row['items']]
+                passed = {'outcome': 'PASS', 'executed': True}
+                smoke = {'smoke': {'OK': 1}, 'partial_filters': False, 'coverage': 'QUERY_ONLY', **passed}
+                self.assertEqual(items, [
+                    ('health', 'health', 'CURRENT', {'health_errors': 0, 'unprocessed_tables': 0, **passed}),
+                    ('check:two', 'check', 'CURRENT', {'id': 'two', 'status': 'PASS', **passed}),
+                    ('check:one', 'check', 'CURRENT', {'id': 'one', 'status': 'PASS', **passed}),
+                    ('smoke:A', 'smoke', 'CURRENT', {'page': 'A', **smoke}),
+                    ('smoke:B', 'smoke', 'CURRENT', {'page': 'B', **smoke}),
+                ])
+                self.assertEqual(row['summary'], {'scopes': 5, 'current_scopes': 5, 'outcomes': {'PASS': 5}})
 
 
 class HandoffTests(unittest.TestCase):
