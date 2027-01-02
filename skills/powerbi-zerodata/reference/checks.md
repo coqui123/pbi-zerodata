@@ -82,9 +82,10 @@ Only HMACs of results are stored, in the private store.
   `PARTIAL`. Cross-filtering from other slicers is not applied.
 - `pbz probe <Table> [--columns A B]`: `has_blanks`, `has_negatives` on numeric columns,
   `has_future_dates` on date columns, plus row, blank-share and cardinality buckets in the
-  shape tier. It does not return duplicate-key or orphan counts, and it does not return
-  calendar year endpoints. Duplicate keys and orphans are `pbz check` kinds (`unique`,
-  `no_orphans`).
+  shape tier. Shape-tier date columns also report `year_span_bucket` for the inclusive
+  calendar span, with values `none`, `1`, `2-5`, `6-10`, `11-25`, `26-50`, and `51+`.
+  The bucket omits calendar year endpoints. Duplicate keys and orphans are `pbz check`
+  kinds (`unique`, `no_orphans`).
 - `pbz health`: objects in error. A measure may include a scrubbed message. Column, partition,
   hierarchy, and relationship errors are the class alone. An unknown class from health, probe,
   index, or snapshot is `ENGINE_UNAVAILABLE`.

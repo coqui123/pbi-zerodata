@@ -335,6 +335,7 @@
               "has_blanks": { "type": "boolean" },
               "has_negatives": { "type": "boolean" },
               "has_future_dates": { "type": "boolean" },
+              "year_span_bucket": { "enum": ["none", "1", "2-5", "6-10", "11-25", "26-50", "51+"] },
               "blank_bucket": { "$ref": "#/$defs/shareBucket" },
               "card_bucket": { "$ref": "#/$defs/countBucket" }
             }

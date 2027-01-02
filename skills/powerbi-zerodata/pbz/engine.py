@@ -495,6 +495,7 @@ def _contract_project(verb, response):
 _TYPES = {"string", "int64", "double", "dateTime", "decimal", "boolean", "binary", "variant", "unknown"}
 _COUNTS = {"0", "1-9", "10-99", "100-999", "1k-9k", "10k+"}
 _SHARES = {"none", "<1%", "1-10%", "10-50%", ">50%"}
+_YEAR_SPANS = {"none", "1", "2-5", "6-10", "11-25", "26-50", "51+"}
 
 
 def _probe(response, request):
@@ -505,7 +506,7 @@ def _probe(response, request):
         request = {}
     if not isinstance(request, dict) or not isinstance(response, dict):
         return _fail("probe", "ENGINE_UNAVAILABLE")
-    strict = request.get("disclosure", "strict") != "shape"
+    strict = request.get("disclosure", "shape") != "shape"
     if response.get("verb") != "probe":
         return _fail("probe", "ENGINE_UNAVAILABLE")
     table = request.get("table")
@@ -552,6 +553,12 @@ def _probe(response, request):
                 break
             if not strict or not key.endswith("_bucket"):
                 clean[key] = value
+        if valid and "year_span_bucket" in col:
+            bucket = col["year_span_bucket"]
+            if col["type"] != "dateTime" or type(bucket) is not str or bucket not in _YEAR_SPANS:
+                continue
+            if not strict:
+                clean["year_span_bucket"] = bucket
         if valid:
             out["columns"].append(clean)
     return out
