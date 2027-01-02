@@ -490,11 +490,10 @@ class JunctionClassificationTests(unittest.TestCase):
         self.assertEqual((kind, payload), ("return", True))
 
     def test_missing_cmd_is_unavailable_for_both_callers(self):
-        import _junction
-
         run = unittest.mock.Mock(side_effect=FileNotFoundError("cmd"))
         kind, payload, _ = self._invoke(self, self.link, self.target, "nt", run)
-        self.assertEqual((kind, payload), ("skip", _junction._SKIP))
+        self.assertEqual((kind, payload),
+                         ("skip", "creating a junction is unavailable: cmd not found"))
         self.assertEqual(run.call_count, 1)
         run = unittest.mock.Mock(side_effect=FileNotFoundError("cmd"))
         kind, payload, _ = self._invoke(None, self.link, self.target, "nt", run)
@@ -502,11 +501,10 @@ class JunctionClassificationTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
 
     def test_non_windows_is_unavailable_without_launching(self):
-        import _junction
-
         run = self._completed(0)
         kind, payload, _ = self._invoke(self, self.link, self.target, "posix", run)
-        self.assertEqual((kind, payload), ("skip", _junction._SKIP))
+        self.assertEqual((kind, payload),
+                         ("skip", "creating a junction is unavailable: non-Windows platform"))
         self.assertEqual(run.call_count, 0)
         kind, payload, _ = self._invoke(None, self.link, self.target, "posix", run)
         self.assertEqual((kind, payload), ("return", False))
@@ -558,10 +556,11 @@ class JunctionClassificationTests(unittest.TestCase):
             self.assertTrue(
                 payload.startswith("junction creation failed unexpectedly"), payload)
             self.assertRegex(payload, r"\b1\b")
-            self.assertIn("OUT-TEXT", payload)
-            self.assertIn("ERR-TEXT", payload)
-            self.assertNotIn("b'OUT-TEXT'", payload)
-            self.assertNotIn("b'ERR-TEXT'", payload)
+            self.assertIn("mklink exited 1", payload)
+            self.assertIn("stdout 8 bytes", payload)
+            self.assertIn("stderr 8 bytes", payload)
+            self.assertNotIn("OUT-TEXT", payload)
+            self.assertNotIn("ERR-TEXT", payload)
 
     def test_launch_permission_error_fails_with_type_name(self):
         run = unittest.mock.Mock(side_effect=PermissionError("denied"))
