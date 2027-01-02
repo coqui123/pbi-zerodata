@@ -28342,10 +28342,10 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
                                  f'{job}: jsonschema install is not an exact == pin: {run!r}')
 
     def test_w02_4_every_step_has_a_name(self):
-        # W02-4: every step in all three jobs is named, so the hosted log
+        # W02-4: every step in every job is named, so the hosted log
         # identifies each phase without reading the workflow.
         jobs = self._shadow_jobs()
-        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate', 'build-engine'})
+        self.assertEqual(set(jobs), {'setup', 'reference', 'shard', 'aggregate', 'build-engine'})
         unnamed = [(job, index, step) for job, steps in jobs.items()
                    for index, step in enumerate(steps)
                    if not step.get('name', '').strip()]
@@ -28383,23 +28383,41 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
         reject_name = 'Reject unsuccessful or cancelled jobs'
         report = self._one(steps, lambda s: s.get('name') == report_name, report_name)['run']
         reject = self._one(steps, lambda s: s.get('name') == reject_name, reject_name)['run']
+        setup_name = 'Reject unsuccessful shard setup'
+        setup_reject = self._one(steps, lambda s: s.get('name') == setup_name, setup_name)
+        self.assertEqual(setup_reject.get('shell'), 'bash')
+        self.assertEqual(setup_reject.get('if'),
+                         "${{ always() && inputs.mode == 'sharded' && needs.setup.result != 'success' }}")
         cases = (
-            ('serial', 'success', 'skipped', 0, None),
-            ('serial', 'failure', 'skipped', 1, 'reference'),
-            ('serial', 'cancelled', 'skipped', 1, 'reference'),
-            ('serial', 'skipped', 'skipped', 1, 'reference'),
-            ('sharded', 'skipped', 'success', 0, None),
-            ('sharded', 'skipped', 'failure', 1, 'shard'),
-            ('sharded', 'skipped', 'cancelled', 1, 'shard'),
-            ('sharded', 'skipped', 'skipped', 1, 'shard'),
+            ('serial', 'success', 'skipped', 'skipped', 0, None),
+            ('serial', 'failure', 'skipped', 'skipped', 1, 'reference'),
+            ('serial', 'cancelled', 'skipped', 'skipped', 1, 'reference'),
+            ('serial', 'skipped', 'skipped', 'skipped', 1, 'reference'),
+            ('sharded', 'skipped', 'success', 'success', 0, None),
+            ('sharded', 'skipped', 'failure', 'success', 1, 'shard'),
+            ('sharded', 'skipped', 'cancelled', 'success', 1, 'shard'),
+            ('sharded', 'skipped', 'skipped', 'success', 1, 'shard'),
+            ('sharded', 'skipped', 'skipped', 'failure', 1, 'shard'),
+            ('sharded', 'skipped', 'skipped', 'cancelled', 1, 'shard'),
+            ('sharded', 'skipped', 'skipped', 'skipped', 1, 'shard'),
         )
-        for mode, reference, shard, expect_rc, expect_name in cases:
-            with self.subTest(mode=mode, reference=reference, shard=shard):
+        for mode, reference, shard, setup, expect_rc, expect_name in cases:
+            with self.subTest(mode=mode, reference=reference, shard=shard, setup=setup):
+                # Apply the setup rejection condition pinned above. The generic
+                # rejection step runs independently, even after setup rejection.
+                if mode == 'sharded' and setup != 'success':
+                    setup_body = re.sub(r'^\|[+-]?\n', '', setup_reject['run']).replace(
+                        '${{ needs.setup.result }}', setup)
+                    rejected_setup = subprocess.run(['bash', '-c', setup_body],
+                                                    capture_output=True, text=True)
+                    self.assertEqual(rejected_setup.returncode, 1, rejected_setup.stderr)
+                    self.assertIn(f'setup job result: {setup}', rejected_setup.stderr)
                 report_body, reject_body = (
                     re.sub(r'^\|[+-]?\n', '', body)
                         .replace('${{ inputs.mode }}', mode)
                         .replace('${{ needs.reference.result }}', reference)
                         .replace('${{ needs.shard.result }}', shard)
+                        .replace('${{ needs.setup.result }}', setup)
                     for body in (report, reject)
                 )
                 reported = subprocess.run(['bash', '-c', report_body], capture_output=True, text=True)
@@ -28490,7 +28508,7 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
 
     def test_w02_11_build_engine_job_structure(self):
         jobs = self._shadow_jobs()
-        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate', 'build-engine'})
+        self.assertEqual(set(jobs), {'setup', 'reference', 'shard', 'aggregate', 'build-engine'})
         job = self._w02_11_job_block('build-engine')
         self.assertRegex(job, r'(?m)^    runs-on: windows-latest$')
         self.assertRegex(job, r'(?m)^    timeout-minutes: 15$')
@@ -28536,9 +28554,9 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
 
     def test_w02_11_shard_consumes_immutable_engine_artifact(self):
         job = self._w02_11_job_block('shard')
-        self.assertRegex(job, r'(?m)^    needs: (?:build-engine|\[build-engine\])$'
-                              r'|^    needs:\n      - build-engine$')
+        self.assertIn('    needs: [build-engine, setup]', job.splitlines())
         condition = ("${{ !cancelled() && inputs.mode == 'sharded' && "
+                     "needs.setup.result == 'success' && "
                      "(inputs.cold_cache || needs.build-engine.result == 'success') }}")
         self.assertIn(f'    if: {condition}', job.splitlines())
 
@@ -28608,14 +28626,22 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
                     self.assertEqual(step.get('if'), 'inputs.cold_cache')
                 else:
                     self.assertNotIn('if', step, job)
-        self.assertEqual(counts, {'reference': 1, 'shard': 1, 'aggregate': 0, 'build-engine': 1})
+        self.assertEqual(counts, {'setup': 0, 'reference': 1, 'shard': 1,
+                                  'aggregate': 0, 'build-engine': 1})
 
-        matrix = re.search(r'(?m)^        shard: \[([^\]]+)\]$',
-                           self._w02_11_job_block('shard'))
-        self.assertIsNotNone(matrix, 'expected an inline shard matrix')
-        shard_count = len(matrix[1].split(','))
+        self.assertIn('        shard: ${{ fromJSON(needs.setup.outputs.shards) }}',
+                      self._w02_11_job_block('shard').splitlines())
+        setup = self._w02_11_job_block('setup')
+        self.assertIn('      shards: ${{ steps.validate.outputs.shards }}', setup.splitlines())
+        validator = self._one(jobs['setup'], lambda s: s.get('id') == 'validate', 'shard setup')
+        self.assertIn('shards=$(seq -s, 0 "$((SHARD_COUNT - 1))")', validator['run'].splitlines())
+        self.assertIn('SHARD_COUNT: ${{ inputs.shard_count }}', validator['env'].splitlines())
+        self.assertRegex(validator['run'], r'''(?m)^printf 'shards=\[%s\]\\n[^']*' \\\n"\$shards" ''')
+        default = re.search(r"(?m)^      shard_count:\n(?:        [^\n]+\n)*?"
+                            r"        default: ['\"]?([0-9]+)['\"]?$", self._shadow_text())
+        self.assertIsNotNone(default, 'expected a default shard count')
         self.assertEqual(counts['build-engine'], 1, 'warm sharded publishes')
-        self.assertEqual(shard_count * counts['shard'], 2, 'cold sharded publishes')
+        self.assertEqual(int(default[1]) * counts['shard'], 2, 'default cold sharded publishes')
         self.assertEqual(counts['reference'], 1, 'serial publishes')
 
 
