@@ -263,7 +263,11 @@ Request `{"private_dir", "port", "table": "T", "columns": ["C"]?, "disclosure": 
 Response `{"table": "T", "rows_bucket": "...", "columns": [{"column": "C", "type": "...",
 "has_blanks": true, "blank_bucket": "1-10%", "card_bucket": "10-99", "has_negatives": false,
 "has_future_dates": false}]}` (booleans in both tiers, buckets only in the shape tier).
-There is no calendar year field.
+Shape-tier date columns may include `year_span_bucket` for the inclusive calendar span
+from the earliest to the latest nonblank year. The vocabulary is `none`, `1`, `2-5`,
+`6-10`, `11-25`, `26-50`, and `51+`. All-blank columns and missing or inverted
+year bounds produce `none`. Only the bucket is disclosed, and it is scoped to the
+probe response.
 
 ### `snapshot-save` / `snapshot-compare`
 Request `{"private_dir", "port", "name": "before-refactor", "project_id": "<uuid>", "queries": [{"id": "q1",

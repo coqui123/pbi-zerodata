@@ -1963,6 +1963,38 @@ with ExitStack() as stack:
         self._assert_public_compare("MATCH")
         self.assertEqual(_tree(self.snaps), before)
 
+    # T03-10: Recovering a published pair adds no snapshot query charge.
+    def test_recovery_compare_spends_only_for_queries(self):
+        charges = {}
+        for phase in ("first recovery", "second recovery", "clean compare"):
+            with self.subTest(phase=phase):
+                if phase != "clean compare":
+                    self._seed_pair()
+                    self._interrupt_spec_replace(OSError("disk"))
+                    self.assertTrue(self.journal.is_file())
+                    self.assertEqual(self.spec.read_bytes(), self.old_spec_bytes)
+                else:
+                    self.assertFalse(self.journal.exists())
+
+                before = checks._load_state(self.ws)["snapshot_queries"]
+                with patch.object(checks, "spend", wraps=checks.spend) as spend:
+                    result = checks.snapshot(self.ws, None, "compare", "different", None)
+                after = checks._load_state(self.ws)["snapshot_queries"]
+
+                self.assertEqual(result["queries"][0]["result"], "MATCH")
+                self._assert_completed()
+                spend.assert_called_once()
+                workspace, kind, count = spend.call_args.args
+                self.assertIs(workspace, self.ws)
+                self.assertEqual(kind, "snapshot_queries")
+                self.assertGreater(count, 0)
+                self.assertEqual(after - before, count)
+                charges[phase] = (kind, count)
+
+        if len(charges) == 3:
+            self.assertEqual(charges["first recovery"], charges["clean compare"])
+            self.assertEqual(charges["second recovery"], charges["clean compare"])
+
     def test_case_07_first_save_recovers_missing_spec(self):
         child = self._public_child("save", "before-spec")
         self.assertEqual(child.returncode, 71, child.stdout + child.stderr)

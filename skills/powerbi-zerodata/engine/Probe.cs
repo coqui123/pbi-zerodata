@@ -64,7 +64,23 @@ public static class Probe
         {
             o["blank_bucket"] = Buckets.Share(stats.Blanks, rows);
             o["card_bucket"] = Buckets.Count(stats.Distinct);
+            if (isDate) o["year_span_bucket"] = YearSpanBucket(stats);
         }
         return o;
+    }
+
+    static string YearSpanBucket(ColStats stats)
+    {
+        if (stats.Distinct == 0 || stats.YearMin is not int min || stats.YearMax is not int max || max < min)
+            return "none";
+        return ((long)max - min + 1) switch
+        {
+            1 => "1",
+            <= 5 => "2-5",
+            <= 10 => "6-10",
+            <= 25 => "11-25",
+            <= 50 => "26-50",
+            _ => "51+",
+        };
     }
 }

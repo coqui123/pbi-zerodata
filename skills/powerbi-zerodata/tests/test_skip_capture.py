@@ -30,6 +30,10 @@ APPROVED_WINDOWS = {
              'needs a non-root POSIX process so directory read permission is enforced'),
         ]
     ],
+    'guard': [
+        'PBZ_SKIP ' + json.dumps({'test': '__main__.T1410GuardTests.test_posix_junction_skip_subprocess_exit',
+                                 'reason': 'junction-unavailable witness requires POSIX'}),
+    ],
     'mcp': [
         'PBZ_SKIP ' + json.dumps({'test': test, 'reason': reason})
         for test, reason in [

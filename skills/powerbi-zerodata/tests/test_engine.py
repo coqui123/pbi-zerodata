@@ -2981,6 +2981,7 @@ if (probeColumn != null)
                 {
                     expected["blank_bucket"] = Buckets.Share(stats.Blanks, stats.Blanks);
                     expected["card_bucket"] = Buckets.Count(stats.Distinct);
+                    if (date) expected["year_span_bucket"] = "none";
                 }
             }
             T(JsonNode.DeepEquals(result, expected), $"{label}: exact column shape and values");
@@ -6196,6 +6197,38 @@ def test_ci_controls() -> None:
            {"allocs": len(allocs), "dirs": len(ci_manifest._CONTROL_DIRS) - dirs_mid})
 
 
+def test_pkg_t4_04_split2_boundary(tmp: Path) -> None:
+    """Run the engine-backed cases from the boundary harness on Windows."""
+    import xml.etree.ElementTree as ET
+
+    helper = tmp / "pkg-t4-04-split2"
+    helper.mkdir()
+    artifacts = helper / "artifacts"
+    engine = S / "engine"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable",
+                       "Nullable": "enable", "DefineConstants": "PKG_T4_04_SPLIT2"}.items():
+        ET.SubElement(properties, key).text = value
+    items = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(items, "ProjectReference", Include=str(engine / "PbzEngine.csproj"))
+    ET.SubElement(items, "Compile", Include=str(engine / "boundary-tests" / "Program.cs"))
+    path = helper / "PkgT404Split2.csproj"
+    ET.ElementTree(project).write(path, encoding="unicode")
+    label = "PKG-T4-04 split 2 boundary (E05-9, E08-15, A-tokens-4)"
+    try:
+        proc = subprocess.run(["dotnet", "run", "--project", str(path),
+                               "--artifacts-path", str(artifacts),
+                               f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                              capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        expect(label, False, str(exc))
+        return
+    expect(label, proc.returncode == 0 and "ALL PASS" in proc.stdout,
+           {"exit": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr})
+
+
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_perf_agg_recognition(tmp)
@@ -6213,6 +6246,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_numeric_precision(tmp)
     test_engine_minor_t245(tmp)
     test_engine_minor_t245_split2(tmp)
+    test_pkg_t4_04_split2_boundary(tmp)
     test_value_index_t311(tmp)
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
@@ -7859,6 +7893,49 @@ class ProjectionTests(unittest.TestCase):
         sys.path.insert(0, str(S))
         from pbz import engine
         self.engine = engine
+
+    # E05-9: pin the default policy and bounded stream copy in the production source.
+    def test_e05_9_copy_tree_budget_policy(self):
+        source = (S / "engine" / "TmdlValidate.cs").read_text(encoding="utf-8")
+        code = re.sub(r"(?<=\d)_(?=\d)", "", source)
+        for limit in (r"200000", r"50000", r"512\s*\*\s*1024\s*\*\s*1024|536870912", r"64"):
+            with self.subTest(limit=limit):
+                self.assertRegex(code, rf"\b(?:{limit})\b")
+        self.assertIn('BadRequestException("candidate folder exceeds snapshot budget")', source)
+
+    def test_e05_9_copy_tree_streams_in_chunks(self):
+        source = (S / "engine" / "TmdlValidate.cs").read_text(encoding="utf-8")
+        copy = source[source.index("static void CopyTree("):source.index("static JsonObject RunSnapshot(")]
+        self.assertNotIn("File.Copy(", copy)
+        self.assertRegex(source, r"\b(?:64\s*\*\s*1024|65_?536)\b")
+        self.assertRegex(copy, r"\.Read\s*\(")
+        self.assertRegex(copy, r"\.Write\s*\(")
+        self.assertIn("ThrowIfCancellationRequested()", copy)
+
+    # A-tokens-4: the numeric-ID path uses bounded distinct values and emits HMACs.
+    def test_a_tokens_4_numeric_id_hmac_indexing(self):
+        source = (S / "engine" / "ValueIndex.cs").read_text(encoding="utf-8")
+        run = re.search(r"(?ms)^    public static JsonObject Run\(Req req, Ctx ctx\).*?^    }", source)
+        self.assertIsNotNone(run)
+        self.assertRegex(run[0], r"(?s)c\.IsNumeric\s*&&\s*IsIdColumn\(c\.Name\).*?\[\s*\"hmacs\"\s*\]")
+        self.assertRegex(source, r"\bTryCanonicalNumericId\(")
+        self.assertRegex(source, r"(?i)TOPN\(")
+        self.assertRegex(source, r"\b(?:valueCap|cap)\s*\+\s*1\b")
+        self.assertIn("vault.Hmac", source)
+        self.assertIn('["capped"]', run[0])
+
+    # E08-15: strict projection keeps the boolean while removing the year bucket.
+    def test_e08_15_strict_drops_year_span_bucket(self):
+        date = {"column": "Date", "type": "dateTime", "year_span_bucket": "51+",
+                "has_future_dates": True}
+        response = {"ok": True, "verb": "probe", "table": "Sales", "columns": [date]}
+        request = {"table": "Sales", "columns": ["Date"]}
+        with self.subTest(disclosure="shape"):
+            self.assertEqual(self.engine._project("probe", response, request), response)
+        with self.subTest(disclosure="strict"):
+            strict = self.engine._project("probe", response, {**request, "disclosure": "strict"})
+            self.assertEqual(strict["columns"], [{"column": "Date", "type": "dateTime",
+                                                  "has_future_dates": True}])
 
     def test_e10_5_validation_precedes_connection(self):
         source = (S / "engine" / "Provenance.cs").read_text(encoding="utf-8")

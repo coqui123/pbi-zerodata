@@ -14,9 +14,13 @@ on:
         type: string
         default: ''
         description: Optional checked-in expected-failure control JSON path
-      canary_shard:
+      shard_count:
         type: choice
-        options: ['', '0', '1']
+        options: ['2', '3', '4']
+        default: '2'
+        description: Number of shards in sharded mode
+      canary_shard:
+        type: string
         default: ''
         description: Failure control; choose the shard without engine-offline
       cold_cache:
@@ -24,13 +28,42 @@ on:
         default: false
         description: Clear pip and NuGet caches before building
 env:
-  PBZ_CI_CANARY_SHARD: ${{ inputs.canary_shard }}
   PBZ_CI_COLD_CACHE: ${{ inputs.cold_cache }}
   PBZ_CI_CONTROLS: ${{ inputs.controls }}
   PYTHONIOENCODING: utf-8
 permissions:
   contents: read
 jobs:
+  setup:
+    if: inputs.mode == 'sharded'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.validate.outputs.shards }}
+      shard_count: ${{ steps.validate.outputs.shard_count }}
+      canary_shard: ${{ steps.validate.outputs.canary_shard }}
+    steps:
+      - name: Validate shard inputs
+        id: validate
+        shell: bash
+        env:
+          SHARD_COUNT: ${{ inputs.shard_count }}
+          CANARY_SHARD: ${{ inputs.canary_shard }}
+        run: |
+          case "$SHARD_COUNT" in
+            2|3|4) ;;
+            *) echo 'Invalid shard count' >&2; exit 1 ;;
+          esac
+          if [[ -n "$CANARY_SHARD" ]]; then
+            if [[ ! "$CANARY_SHARD" =~ ^(0|[1-9][0-9]*)$ || ${#CANARY_SHARD} -ne 1 ]] ||
+               (( CANARY_SHARD >= SHARD_COUNT )); then
+              echo 'Invalid canary shard' >&2
+              exit 1
+            fi
+          fi
+          shards=$(seq -s, 0 "$((SHARD_COUNT - 1))")
+          printf 'shards=[%s]\nshard_count=%s\ncanary_shard=%s\n' \
+            "$shards" "$SHARD_COUNT" "$CANARY_SHARD" >> "$GITHUB_OUTPUT"
   reference:
     if: inputs.mode == 'serial'
     runs-on: windows-latest
@@ -131,8 +164,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
   shard:
-    needs: build-engine
-    if: ${{ !cancelled() && inputs.mode == 'sharded' && (inputs.cold_cache || needs.build-engine.result == 'success') }}
+    needs: [build-engine, setup]
+    if: ${{ !cancelled() && inputs.mode == 'sharded' && needs.setup.result == 'success' && (inputs.cold_cache || needs.build-engine.result == 'success') }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -142,7 +175,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
+        shard: ${{ fromJSON(needs.setup.outputs.shards) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -215,7 +248,9 @@ jobs:
           }
       - name: Offline suites (shard)
         timeout-minutes: 25
-        run: python tests/run_offline.py --shard ${{ matrix.shard }} --shards 2 --report ci-results/shard-${{ matrix.shard }}.json --output-root "${{ runner.temp }}"
+        env:
+          PBZ_CI_CANARY_SHARD: ${{ needs.setup.outputs.canary_shard }}
+        run: python tests/run_offline.py --shard ${{ matrix.shard }} --shards ${{ needs.setup.outputs.shard_count }} --report ci-results/shard-${{ matrix.shard }}.json --output-root "${{ runner.temp }}"
       - name: Upload evidence
         uses: actions/upload-artifact@v4
         if: always()
@@ -225,7 +260,7 @@ jobs:
           if-no-files-found: error
   aggregate:
     if: always()
-    needs: [reference, shard]
+    needs: [reference, shard, setup]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -258,8 +293,14 @@ jobs:
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --serial-only evidence
       - name: Equivalence check (sharded)
         id: equivalence_sharded
-        if: inputs.mode == 'sharded'
-        run: python skills/powerbi-zerodata/tests/ci_equivalence.py --shards-only evidence
+        if: inputs.mode == 'sharded' && needs.setup.result == 'success' && needs.shard.result == 'success'
+        run: python skills/powerbi-zerodata/tests/ci_equivalence.py --shards-only --expected-shards ${{ needs.setup.outputs.shard_count }} evidence
+      - name: Reject unsuccessful shard setup
+        if: ${{ always() && inputs.mode == 'sharded' && needs.setup.result != 'success' }}
+        shell: bash
+        run: |
+          echo "setup job result: ${{ needs.setup.result }}" >&2
+          exit 1
       - name: Reject unsuccessful or cancelled jobs
         if: always()
         shell: bash

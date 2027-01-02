@@ -18,6 +18,8 @@ public static class TmdlValidate
     internal static Action? BeforeInventoryForTests;
     internal static Func<double>? ElapsedSecondsForTests;
     internal static Action<string>? AfterCopyFileForTests;
+    internal static Action<string>? DuringCopyFileForTests;
+    internal static (int Entries, int Files, long Bytes, int Depth)? CopyLimitsForTests;
     internal static Action<string>? AfterSnapshotCleanupForTests;
     internal static Action<string>? DuringSnapshotCleanupForTests;
 
@@ -231,21 +233,52 @@ public static class TmdlValidate
     {
         cancellation.ThrowIfCancellationRequested();
         LinkGuard.Refuse(source);
-        Directory.CreateDirectory(destination);
-        foreach (var entry in Directory.EnumerateFileSystemEntries(source))
+        var limits = CopyLimitsForTests ?? (Entries: 200_000, Files: 50_000, Bytes: (long)(512 * 1024 * 1024), Depth: 64);
+        int entries = 0, files = 0;
+        long bytes = 0;
+        var buffer = new byte[64 * 1024];
+        CopyDirectory(source, destination, 0);
+
+        void CopyDirectory(string from, string to, int depth)
         {
-            cancellation.ThrowIfCancellationRequested();
-            LinkGuard.Refuse(entry);
-            string target = Path.Combine(destination, Path.GetFileName(entry));
-            if (File.GetAttributes(entry).HasFlag(FileAttributes.Directory))
-                CopyTree(entry, target, cancellation);
-            else if (string.Equals(Path.GetExtension(entry), ".tmdl", StringComparison.OrdinalIgnoreCase))
+            if (depth > limits.Depth) RefuseBudget();
+            Directory.CreateDirectory(to);
+            foreach (var entry in Directory.EnumerateFileSystemEntries(from))
             {
                 cancellation.ThrowIfCancellationRequested();
-                File.Copy(entry, target);
-                AfterCopyFileForTests?.Invoke(target);
+                LinkGuard.Refuse(entry);
+                if (++entries > limits.Entries) RefuseBudget();
+                string target = Path.Combine(to, Path.GetFileName(entry));
+                var attributes = File.GetAttributes(entry);
+                if (attributes.HasFlag(FileAttributes.Directory))
+                    CopyDirectory(entry, target, depth + 1);
+                else if (string.Equals(Path.GetExtension(entry), ".tmdl", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (++files > limits.Files || new FileInfo(entry).Length > limits.Bytes - bytes)
+                        RefuseBudget();
+                    using (var input = new FileStream(entry, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write))
+                    {
+                        while (true)
+                        {
+                            cancellation.ThrowIfCancellationRequested();
+                            int read = input.Read(buffer, 0, buffer.Length);
+                            if (read == 0) break;
+                            if (read > limits.Bytes - bytes) RefuseBudget();
+                            bytes += read;
+                            output.Write(buffer, 0, read);
+                            DuringCopyFileForTests?.Invoke(entry);
+                        }
+                    }
+                    File.SetLastWriteTimeUtc(target, File.GetLastWriteTimeUtc(entry));
+                    if (attributes.HasFlag(FileAttributes.ReadOnly))
+                        File.SetAttributes(target, File.GetAttributes(target) | FileAttributes.ReadOnly);
+                    AfterCopyFileForTests?.Invoke(target);
+                }
             }
         }
+
+        static void RefuseBudget() => throw new BadRequestException("candidate folder exceeds snapshot budget");
     }
 
     static JsonObject RunSnapshot(Req req, Ctx ctx, string folder, Budget budget)

@@ -4,6 +4,7 @@ Run: python tests/test_guard.py
 """
 from __future__ import annotations
 
+import argparse
 import ast
 import base64
 import contextlib
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -67,8 +69,19 @@ def _summary_line(records) -> str:
     return f"{passed}/{total} passed, {skips} skipped"
 
 
-def _exit_code(records) -> int:
-    return 1 if any(s == "fail" for _, s in records) else 0
+def _strict_skips(environ, platform) -> bool:
+    return (environ.get("PBZ_GUARD_STRICT_SKIPS") == "1"
+            or (platform == "win32" and environ.get("PBZ_GUARD_ALLOW_SKIPS") != "1"))
+
+
+def _exit_code(records, strict=None) -> int:
+    if strict is None:
+        strict = _strict_skips(os.environ, sys.platform)
+    return int(any(
+        status == "fail" or (strict and status == "skip" and
+                             any(term in name.lower() for term in ("junction", "link", "retarget")))
+        for name, status in records
+    ))
 
 
 def _shape_ok(out) -> bool:
@@ -644,20 +657,24 @@ def _glob_regex_cache():
             clear()
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", help="run table cases whose names contain this substring")
+    args = parser.parse_args(argv)
     _RECORDS.clear()
-    _collect("accounting self-checks", _accounting_self_checks())
+    if args.case is None:
+        _collect("accounting self-checks", _accounting_self_checks())
     tmp = None
     try:
         tmp = tempfile.mkdtemp(prefix="pbzguard-")
-        return _main(tmp)
+        return _main(tmp, args.case)
     finally:
         if tmp is not None:
             _unlink_junctions(tmp)
             shutil.rmtree(tmp)
 
 
-def _main(tmp) -> int:
+def _main(tmp, case_filter=None) -> int:
     d = build(tmp)
     ws, syn, other = d["ws"], d["syn"], d["other"]
     j = os.path.join
@@ -783,10 +800,18 @@ def _main(tmp) -> int:
         ("cat unsafe filename allowed", pre("Bash", {"command": "cat unsafe-notes.md"}, ws), None),
     ]
 
+    if case_filter is not None:
+        cases = [case for case in cases if case_filter in case[0]]
+        if not cases:
+            print(f"No table cases match {case_filter!r}")
+            return 2
     _loop_mark = len(_RECORDS)
     jobs = list(_case_jobs(cases, env, ws))
     for (name, _, _, agent, _), outcome in zip(jobs, _case_waves(jobs), strict=True):
         _report_case(name, agent, outcome)
+    if case_filter is not None:
+        print(_summary_line(_RECORDS))
+        return _exit_code(_RECORDS)
     loop_records = list(_RECORDS[_loop_mark:])
 
     empty_stdin = subprocess.run([sys.executable, "-I", "-S", GUARD, "--agent", "claude"],
@@ -1417,60 +1442,65 @@ def _private_root_memo() -> tuple[int, int, int]:
         for i in range(70):
             nest = os.path.join(nest, f"d{i}")
         store_d = os.path.join(nest, "store")
-        os.makedirs(store_d)
-        with open(os.path.join(store_d, "note.txt"), "w", encoding="utf-8") as f:
-            f.write("old")
-        deep_made = _mklink(configured_d, old_d)
-        if deep_made.returncode != 0:
-            print("SKIP deep-nest private-root junction")
-            _record("memo skip: deep nest private root junction", "skip")
+        try:
+            os.makedirs(store_d)
+        except OSError:
+            print("SKIP deep nest fixture unavailable")
+            _record("memo skip: deep nest fixture unavailable", "skip")
         else:
-            # Mirror the nested path under the junction.
-            leaf_d = configured_d
-            for i in range(70):
-                leaf_d = os.path.join(leaf_d, f"d{i}")
-            leaf_d = os.path.join(leaf_d, "store")
-            os.environ["PBZ_PRIVATE_ROOT"] = leaf_d
-            guard._PRIVATE["stamp"] = None
-            checks += 1
-            _f = failures
-            if not guard.global_denied(guard.norm(os.path.join(store_d, "note.txt"))):
-                print("FAIL deep-nest warm did not deny old target")
-                failures += 1
-            _record("memo check: deep nest warm did not deny old target", "fail" if failures > _f else "pass")
-            env_d = os.environ.get("PBZ_PRIVATE_ROOT")
-            leaf_d_before = os.lstat(leaf_d)
-            os.rmdir(configured_d)
-            os.rename(old_d, new_d)
-            deep_again = _mklink(configured_d, new_d)
-            if deep_again.returncode != 0:
-                print("SKIP deep-nest retarget")
-                _record("memo skip: deep nest retarget", "skip")
+            with open(os.path.join(store_d, "note.txt"), "w", encoding="utf-8") as f:
+                f.write("old")
+            deep_made = _mklink(configured_d, old_d)
+            if deep_made.returncode != 0:
+                print("SKIP deep-nest private-root junction")
+                _record("memo skip: deep nest private root junction", "skip")
             else:
-                checks += 1
-                _f = failures
-                if os.environ.get("PBZ_PRIVATE_ROOT") != env_d:
-                    print("FAIL deep-nest env changed")
-                    failures += 1
-                _record("memo check: deep nest env changed", "fail" if failures > _f else "pass")
-                checks += 1
-                _f = failures
-                after_leaf_d = os.lstat(leaf_d)
-                if (after_leaf_d.st_dev, after_leaf_d.st_ino) != (leaf_d_before.st_dev, leaf_d_before.st_ino):
-                    print("FAIL deep-nest leaf identity changed")
-                    failures += 1
-                _record("memo check: deep nest leaf identity changed", "fail" if failures > _f else "pass")
-                # Rebuild nest path under new_d for the canonical note.
-                new_nest = new_d
+                # Mirror the nested path under the junction.
+                leaf_d = configured_d
                 for i in range(70):
-                    new_nest = os.path.join(new_nest, f"d{i}")
-                new_note_d = os.path.join(new_nest, "store", "note.txt")
+                    leaf_d = os.path.join(leaf_d, f"d{i}")
+                leaf_d = os.path.join(leaf_d, "store")
+                os.environ["PBZ_PRIVATE_ROOT"] = leaf_d
+                guard._PRIVATE["stamp"] = None
                 checks += 1
                 _f = failures
-                if not guard.global_denied(guard.norm(new_note_d)):
-                    print("FAIL deep-nest retarget did not deny the new target")
+                if not guard.global_denied(guard.norm(os.path.join(store_d, "note.txt"))):
+                    print("FAIL deep-nest warm did not deny old target")
                     failures += 1
-                _record("memo check: deep nest retarget did not deny the new target", "fail" if failures > _f else "pass")
+                _record("memo check: deep nest warm did not deny old target", "fail" if failures > _f else "pass")
+                env_d = os.environ.get("PBZ_PRIVATE_ROOT")
+                leaf_d_before = os.lstat(leaf_d)
+                os.rmdir(configured_d)
+                os.rename(old_d, new_d)
+                deep_again = _mklink(configured_d, new_d)
+                if deep_again.returncode != 0:
+                    print("SKIP deep-nest retarget")
+                    _record("memo skip: deep nest retarget", "skip")
+                else:
+                    checks += 1
+                    _f = failures
+                    if os.environ.get("PBZ_PRIVATE_ROOT") != env_d:
+                        print("FAIL deep-nest env changed")
+                        failures += 1
+                    _record("memo check: deep nest env changed", "fail" if failures > _f else "pass")
+                    checks += 1
+                    _f = failures
+                    after_leaf_d = os.lstat(leaf_d)
+                    if (after_leaf_d.st_dev, after_leaf_d.st_ino) != (leaf_d_before.st_dev, leaf_d_before.st_ino):
+                        print("FAIL deep-nest leaf identity changed")
+                        failures += 1
+                    _record("memo check: deep nest leaf identity changed", "fail" if failures > _f else "pass")
+                    # Rebuild nest path under new_d for the canonical note.
+                    new_nest = new_d
+                    for i in range(70):
+                        new_nest = os.path.join(new_nest, f"d{i}")
+                    new_note_d = os.path.join(new_nest, "store", "note.txt")
+                    checks += 1
+                    _f = failures
+                    if not guard.global_denied(guard.norm(new_note_d)):
+                        print("FAIL deep-nest retarget did not deny the new target")
+                        failures += 1
+                    _record("memo check: deep nest retarget did not deny the new target", "fail" if failures > _f else "pass")
 
         # Incomplete closure must not authorize memo reuse.
         _closure_mark = len(_RECORDS)
@@ -2107,9 +2137,123 @@ class T310T147WitnessTests(__import__("unittest").TestCase):
         )
 
 
+# T14-10: harness witnesses run outside the decision-table tally.
+class T1410GuardTests(unittest.TestCase):
+    def test_strict_skip_defaults_and_overrides(self):
+        from test_guard import _strict_skips
+
+        for environ, platform, expected in (
+            ({}, "win32", True),
+            ({"PBZ_GUARD_ALLOW_SKIPS": "1"}, "win32", False),
+            ({}, "posix", False),
+            ({"PBZ_GUARD_STRICT_SKIPS": "1"}, "posix", True),
+        ):
+            with self.subTest(environ=environ, platform=platform):
+                self.assertEqual(_strict_skips(environ, platform), expected)
+
+    def test_strict_exit_for_platform_dependent_skips(self):
+        with patch.dict(os.environ, {"PBZ_GUARD_STRICT_SKIPS": "1"}):
+            for name in ("log junction unavailable", "link dotdot unavailable", "memo skip: retarget"):
+                with self.subTest(name=name):
+                    self.assertNotEqual(_exit_code([(name, "skip")]), 0)
+            self.assertEqual(_exit_code([("memo skip: deep nest fixture unavailable", "skip")]), 0)
+
+    @unittest.skipUnless(os.name == "posix", "junction-unavailable witness requires POSIX")
+    def test_posix_junction_skip_subprocess_exit(self):
+        script = (
+            "import test_guard as guard; guard._log_junction(); "
+            "assert guard._RECORDS == [('log junction unavailable', 'skip')], guard._RECORDS; "
+            "raise SystemExit(guard._exit_code(guard._RECORDS))"
+        )
+        for strict in ("0", "1"):
+            with self.subTest(strict=strict):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script], cwd=HERE,
+                    env=dict(os.environ, PBZ_GUARD_STRICT_SKIPS=strict, PBZ_GUARD_ALLOW_SKIPS="0"),
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(result.stderr, "")
+                self.assertIn("SKIP", result.stdout)
+                if strict == "1":
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0)
+
+    def test_skip_opt_out_exits_zero(self):
+        with patch.dict(os.environ, {"PBZ_GUARD_ALLOW_SKIPS": "1", "PBZ_GUARD_STRICT_SKIPS": "0"}):
+            self.assertEqual(_exit_code([("log junction unavailable", "skip")]), 0)
+
+    def test_case_selection_evaluates_only_matching_table_case(self):
+        self.addCleanup(_RECORDS.__setitem__, slice(None), list(_RECORDS))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--case", "file tool malformed"]), 0)
+        self.assertEqual(_RECORDS, [
+            ("generic file tool malformed path [claude]", "pass"),
+            ("generic file tool malformed path [codex]", "pass"),
+        ])
+        self.assertIn("2/2 passed, 0 skipped", output.getvalue())
+
+    def test_case_selection_without_match_exits_two(self):
+        self.addCleanup(_RECORDS.__setitem__, slice(None), list(_RECORDS))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--case", "no-such-t14-10-case"]), 2)
+
+    def test_deep_nest_makedirs_handles_oserror(self):
+        # The deep fixture is reached only through platform-dependent link setup.
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        memo = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_private_root_memo")
+        for node in ast.walk(memo):
+            if not isinstance(node, ast.Try):
+                continue
+            covers_makedirs = any(
+                isinstance(call, ast.Call) and ast.unparse(call.func) == "os.makedirs"
+                and call.args and ast.unparse(call.args[0]) == "store_d"
+                for statement in node.body for call in ast.walk(statement)
+            )
+            if covers_makedirs and any(
+                handler.type is not None and ast.unparse(handler.type) == "OSError"
+                and any(isinstance(value, ast.Constant)
+                        and value.value == "memo skip: deep nest fixture unavailable"
+                        for value in ast.walk(handler))
+                for handler in node.handlers
+            ):
+                return
+        self.fail("Expected deep-nest makedirs to catch OSError and record its fixture skip")
+
+    def test_policy_budget_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = build(tmp)["ws"]
+            policy_path = Path(ws) / ".pbz" / "policy.json"
+            original = json.loads(policy_path.read_text(encoding="utf-8"))
+            budgets = {
+                "session_checks": 300, "per_target": 60, "constants_per_target": 3,
+                "probes_per_day": 100, "snapshot_queries_per_day": 200, "smoke_runs_per_day": 50,
+            }
+            original["budgets"] = budgets
+            policy_path.write_text(json.dumps(original), encoding="utf-8")
+            home = os.path.join(tmp, "home")
+            env = dict(os.environ, PBZ_PRIVATE_ROOT=os.path.join(tmp, "private"),
+                       HOME=home, USERPROFILE=home)
+            for key, limit in budgets.items():
+                for delta, expected in ((1, "loosen"), (-1, None)):
+                    with self.subTest(key=key, delta=delta):
+                        changed = {**original, "budgets": {**budgets, key: limit + delta}}
+                        event = pre("Write", {"file_path": str(policy_path),
+                                              "content": json.dumps(changed)}, ws)
+                        for agent in ("claude", "codex"):
+                            _, diagnostic, passed = _case_outcome(
+                                f"T14-10 budget pin {key} {delta:+d}",
+                                event, expected, agent, env=env)
+                            self.assertTrue(passed, diagnostic)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sys.exit(main())
     _witness = __import__("unittest").TestLoader().loadTestsFromTestCase(T310T1411WitnessTests)
     _witness.addTests(__import__("unittest").TestLoader().loadTestsFromTestCase(T310T147WitnessTests))
+    _witness.addTests(unittest.TestLoader().loadTestsFromTestCase(T1410GuardTests))
     if not __import__("unittest").TextTestRunner(verbosity=1).run(_witness).wasSuccessful():
         sys.exit(1)
     test_guard_launches_use_fixture_private_root()

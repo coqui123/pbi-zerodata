@@ -382,19 +382,25 @@ class Classifier:
         # An exact HMAC hit is the only reason a non-Latin value is hidden; nothing is guessed.
         min_len = 2 if nonlatin else 4
         min_alpha = 2 if nonlatin else 3
-        if len(s) < min_len or sum(ch.isalpha() for ch in s) < min_alpha or s.lower() in self.model_names:
+        if s.lower() in self.model_names:
             return None
+        passes_gate = len(s) >= min_len and sum(ch.isalpha() for ch in s) >= min_alpha
         # Latin single words still need the specific/proper-noun gate. Non-Latin and uncased
         # scripts have no title case to test; an exact index hit is the only reason to hide them.
-        if not nonlatin and len(WORD_RE.findall(s)) < 2 and not self._specific(s) \
+        if passes_gate and not nonlatin and len(WORD_RE.findall(s)) < 2 and not self._specific(s) \
                 and not (s[:1].isupper() and is_proper_noun(s)):
+            passes_gate = False
+        if not passes_gate and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{5,}", s):
             return None
         col = self.hmac_to_col.get(dpapi.hmac_hex(self.key, value))
         if not col:
             return None
+        kind = self.col_kind.get(col, "person")
+        if not passes_gate and kind != "identifier":
+            return None
         if nonlatin:
             return col
-        if self._fits_kind(value, self.col_kind.get(col, "person")):
+        if self._fits_kind(value, kind):
             return col
         return None
 

@@ -399,14 +399,89 @@ class TestWatch(unittest.TestCase):
             mock_val.assert_called_once()
             self.assertEqual(mock_sleep.call_count, 2)
 
+    # T09-3: A changed tree remains pending after a failed pre- or post-scan.
+    @patch("time.sleep", return_value=None)
+    def test_changed_tree_is_validated_after_transient_scan_failure(self, mock_sleep):
+        model_file = os.path.join(self.project.mirror_model, "a.tmdl")
+        baseline = b"table A\n"
+        changed = b"table A_modified\n"
+        real_digest = watch.tree_digest
+
+        def change_input(_seconds):
+            if mock_sleep.call_count == 1:
+                with open(model_file, "wb") as f:
+                    f.write(changed)
+
+        for failure, failed_interval, expected_validations, accepted_counts in (
+            ("failed pre", ["failed pre"], [("baseline pre", baseline),
+                                            ("recovery pre", changed)], [1, 2]),
+            ("failed post", ["changed pre", "failed post"],
+             [("baseline pre", baseline), ("changed pre", changed),
+              ("recovery pre", changed)], [1, 3]),
+        ):
+            with self.subTest(failure=failure):
+                with open(model_file, "wb") as f:
+                    f.write(baseline)
+                mock_sleep.reset_mock()
+                mock_sleep.side_effect = change_input
+                phases = ["baseline pre", "baseline post", *failed_interval,
+                          "recovery pre", "recovery post"]
+                remaining = iter(phases)
+                validations = []
+                phase = None
+
+                def digest(ws, project):
+                    nonlocal phase
+                    phase = next(remaining)
+                    if phase == failure:
+                        raise PbzError("SCAN_FAILED", "filesystem scan failed")
+                    return real_digest(ws, project)
+
+                def validate_tree(_ws, _project):
+                    with open(model_file, "rb") as f:
+                        validations.append((phase, f.read()))
+                    return [{"severity": "warning"}] * len(validations)
+
+                with patch.object(watch, "tree_digest", side_effect=digest) as mock_digest, \
+                     patch.object(validate, "run_mirror", side_effect=validate_tree) as mock_val, \
+                     patch.object(bpa, "run", return_value={}):
+                    out = watch.run(self.ws, self.project, seconds=1, intervals=3)
+
+                self.assertEqual(mock_digest.call_count, len(phases))
+                self.assertEqual(mock_val.call_count, len(expected_validations))
+                self.assertEqual(validations, expected_validations)
+                self.assertEqual([p["validate"] for p in out["passes"]], accepted_counts)
+                self.assertEqual(mock_sleep.call_args_list, [call(1)] * 2)
+
+    # T09-3: A successful scan and validation reset the consecutive failure count.
+    @patch("time.sleep", return_value=None)
+    def test_success_between_nine_scan_failures_prevents_escalation(self, mock_sleep):
+        failure = PbzError("SCAN_FAILED", "filesystem scan failed")
+        phases = ([failure] * 9 + ["first success"] * 2
+                  + [failure] * 9 + ["second success"] * 2)
+        with patch.object(watch, "tree_digest", side_effect=phases) as mock_digest, \
+             patch.object(validate, "run_mirror", side_effect=[[], [{"severity": "warning"}]]) as mock_val, \
+             patch.object(bpa, "run", return_value={}):
+            out = watch.run(self.ws, self.project, seconds=1, intervals=20)
+
+        self.assertEqual(mock_digest.call_count, len(phases))
+        self.assertEqual(mock_val.call_count, 2)
+        self.assertEqual([p["validate"] for p in out["passes"]], [0, 1])
+        self.assertEqual(mock_sleep.call_args_list, [call(1)] * 19)
+
+    # T09-3: The tenth consecutive pre-scan failure escalates before validation.
     @patch("time.sleep", return_value=None)
     def test_persistent_scan_failure_escalates_after_max_retries(self, mock_sleep):
-        with patch.object(watch, "tree_digest", side_effect=PbzError("SCAN_FAILED", "filesystem scan failed")):
+        phases = [PbzError("SCAN_FAILED", "filesystem scan failed")] * 10
+        with patch.object(watch, "tree_digest", side_effect=phases) as mock_digest, \
+             patch.object(validate, "run_mirror") as mock_val:
             with self.assertRaises(PbzError) as ctx:
                 watch.run(self.ws, self.project, seconds=1, intervals=12)
             self.assertEqual(ctx.exception.code, "SCAN_FAILED")
             self.assertEqual(ctx.exception.detail, "exceeded maximum consecutive scan failures")
-            self.assertEqual(mock_sleep.call_count, 9)
+            self.assertEqual(mock_digest.call_count, 10)
+            mock_val.assert_not_called()
+            self.assertEqual(mock_sleep.call_args_list, [call(1)] * 9)
 
     @patch("time.sleep", return_value=None)
     def test_persistent_post_validation_scan_failure_escalates_after_max_retries(self, mock_sleep):

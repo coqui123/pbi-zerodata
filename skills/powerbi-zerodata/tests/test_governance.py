@@ -540,12 +540,16 @@ def main() -> int:
     os.makedirs(os.path.dirname(pol_path), exist_ok=True)
     json.dump({"budgets": {"constants_per_target": 0}}, open(pol_path, "w"))
     check("GuessOne" in mirror_text, "test setup: agent literal not in the mirror")
+    patcher = patch.object(checks.desktop, "require_port", return_value=12345)
+    patcher.start()
+    atexit.register(patcher.stop)
     out = checks.run_checks(ws, project, {"checks": [{"id": "a", "kind": "nonblank", "expr": "[Base Unused] + 0"}]})
     check(out["results"][0]["status"] == "BUDGET",
           f"a literal reached through a measure was not charged: {out['results'][0].get('status')}")
     out = checks.run_checks(ws, project, {"checks": [{"id": "b", "kind": "nonblank", "expr": "[Wrapped] + 0"}]})
     check(out["results"][0]["status"] == "BUDGET",
           f"transitive literal charging through Wrapped was not charged: {out['results'][0].get('status')}")
+    patcher.stop()
     st = checks._load_state(ws)
     check(checks._h("GuessOne") in st["ledger"]["authored"],
           "authored literal did not remain in the disclosure ledger")
