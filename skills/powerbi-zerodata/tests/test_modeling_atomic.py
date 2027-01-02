@@ -75,6 +75,42 @@ class ModelingAtomicTests(unittest.TestCase):
                "function AddOne = (x : int64) => x + 1\n\tlineageTag: t1\n")
         return ws, project, mdef
 
+    def test_modeling_commit_boundary(self):
+        cases = (
+            (modeling.format_expression, ("[Keep]", '"0"'), ("[Keep]", "[Missing]"), {"upgrade": True}, "UNKNOWN_REF", 2),
+            (modeling.function_add, ("AddTwo", "(x : int64)", "x + 2"),
+             ("AddOne", "(x : int64)", "x + 2"), {"upgrade": True}, "NAME_TAKEN", 2),
+            (modeling.function_rename, ("AddOne", "AddTwo"), ("AddOne", "Keep"), {}, "BAD_REQUEST", 2),
+            (modeling.function_import, (), (), {}, "NAME_TAKEN", 1),
+        )
+        for operation, args, refused, kwargs, code, writes in cases:
+            with self.subTest(operation=operation.__name__):
+                ws, project, mdef = self._project()
+                if operation is modeling.function_import:
+                    _write(os.path.join(mdef, "database.tmdl"), "database\n\tcompatibilityLevel: 1702\n")
+                    source = os.path.join(ws.root, "import.tmdl")
+                    duplicate = os.path.join(ws.root, "duplicate.tmdl")
+                    _write(source, "function AddTwo = (x : int64) => x + 2\n"
+                                   "function AddThree = (x : int64) => x + 3\n")
+                    _write(duplicate, "function AddOne = (x : int64) => x + 1\n")
+                    args, refused = (source,), (duplicate,)
+                before = _bytes(ws.mirror)
+                with patch.object(modeling, "commit_bytes", wraps=modeling.commit_bytes) as commit:
+                    with self.assertRaises(PbzError) as caught:
+                        operation(ws, project, *refused, **kwargs)
+                    self.assertEqual(caught.exception.code, code)
+                    commit.assert_not_called()
+                    self.assertEqual(_bytes(ws.mirror), before)
+                    with patch.object(modeling, "_compile_functions", return_value="NOT_RUN"):
+                        out = operation(ws, project, *args, **kwargs)
+                    self.assertEqual(commit.call_count, 1)
+                    self.assertEqual(len(commit.call_args.args[0]), writes)
+                    if operation is modeling.function_import:
+                        self.assertEqual(out["functions"], ["AddTwo", "AddThree"])
+                        imported = Path(mdef, "functions.tmdl").read_text(encoding="utf-8")
+                        self.assertIn("function AddTwo", imported)
+                        self.assertIn("function AddThree", imported)
+
     def _recording_fault(self):
         real = common.write_text
         calls = {"attempted": [], "completed": [], "failed": []}

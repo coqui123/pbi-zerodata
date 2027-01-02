@@ -66,6 +66,18 @@ class PreviewAtomicTests(unittest.TestCase):
 
         return ws, project
 
+    def test_preview_commit_boundary(self):
+        before = _files(self.ws.mirror)
+        with patch.object(preview, "commit_bytes", wraps=preview.commit_bytes) as commit:
+            with self.assertRaises(common.PbzError) as caught:
+                preview.run(self.ws, self.project, page="missing")
+            self.assertEqual(caught.exception.code, "NOT_FOUND")
+            commit.assert_not_called()
+            self.assertEqual(_files(self.ws.mirror), before)
+            preview.run(self.ws, self.project)
+            self.assertEqual(commit.call_count, 1)
+            self.assertEqual(len(commit.call_args.args[0]), 4)
+
     def test_second_page_failure_restores_first(self):
         first = hashlib.sha256(b"p1").hexdigest()[:20]
         second = hashlib.sha256(b"p2").hexdigest()[:20]
