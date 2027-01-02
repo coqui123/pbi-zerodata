@@ -265,6 +265,53 @@ class IndexMatchTests(unittest.TestCase):
                 mutant.assert_called_once_with("-12345-ABC", numbers=True)
 
 
+# A-tokens-4: load identifier entries through the published index and match exact text.
+class IndexedIdentifierTests(unittest.TestCase):
+    def _load(self, label, dtype, values):
+        key = b"k" * 32
+        entry = {"type": dtype, "class": "high",
+                 "hmacs": [dpapi.hmac_hex(key, value) for value in values]}
+        with tempfile.TemporaryDirectory() as private:
+            index = Path(private) / "index.json"
+            index.write_text(json.dumps({"columns": {label: entry}}), encoding="utf-8")
+            index_store.publish(private, "Synth", {}, blobs={
+                "index.json": index.read_bytes(), "categories.bin": b"{}",
+            })
+            with patch.object(dpapi, "unprotect", return_value=b"{}"), \
+                    patch.object(dpapi, "load_key", return_value=key):
+                return Classifier(None, private, {}, "Synth")
+
+    def test_text_identifiers_match_exact_index_entries(self):
+        label = "Orders[Record Code]"
+        values = ("123456", "AB123456", "0123456", "123-456")
+        clf = self._load(label, "string", values)
+        self.assertEqual(clf.mode, "index")
+        self.assertEqual(clf.col_kind.get(label), "identifier")
+        for value in values:
+            with self.subTest(value=value):
+                self.assertEqual(clf.hmac_column(value), label)
+
+    def test_text_identifier_rejects_disallowed_and_absent_values(self):
+        clf = self._load("Orders[Record Code]", "string",
+                         ("123456", "0123456", "12345", "-123456", "123456.0"))
+        for value in ("12345", "123456.0", "-123456", "654321", "012345", "123-456"):
+            with self.subTest(value=value):
+                self.assertIsNone(clf.hmac_column(value))
+
+    def test_numeric_identifier_matches_loaded_hmac(self):
+        label = "Orders[Record ID]"
+        clf = self._load(label, "int64", ("123456",))
+        self.assertEqual(clf.col_kind.get(label), "identifier")
+        self.assertIsNone(clf.hmac_column("0123456"))
+        self.assertEqual(clf.hmac_column("123456"), label)
+
+    def test_person_column_retains_existing_gate(self):
+        label = "People[Owner]"
+        clf = self._load(label, "string", ("123456", "Ada Jones"))
+        self.assertEqual(clf.hmac_column("Ada Jones"), label)
+        self.assertIsNone(clf.hmac_column("123456"))
+
+
 _VISUAL_SCHEMA = (
     "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/"
     "visualContainer/2.4.0/schema.json")
