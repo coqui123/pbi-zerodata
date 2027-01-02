@@ -625,7 +625,8 @@ class RecoveryHonestyTests(unittest.TestCase):
             with patch.object(os, "rename", rename_with_first_save), patch.object(
                     mirror, "_install_before_image", side_effect=install_with_second_save) as install:
                 first = mirror.recover(self.ws, self.project)
-            install.assert_called_once_with(target, first_editor)
+            self.assertEqual(install.call_count, 1)
+            self.assertEqual(install.call_args.args[:2], (target, first_editor))
             expected_conflict = [{"id": transaction_id, "result": "RECOVERY_CONFLICT",
                                   "conflicts": [rel]}]
             self.assertEqual(first["result"], "RECOVERY_REQUIRED")
@@ -711,12 +712,13 @@ class RecoveryHonestyTests(unittest.TestCase):
                     if racing:
                         with open(path, "wb") as handle:
                             handle.write(editor)
-                    return install(path, content)
+                    return install(path, content, *args)
 
                 with patch.object(mirror, "_install_before_image",
                                   side_effect=install_with_editor) as attempted:
                     out = mirror._restore_transaction(self.ws, self.project, directory, journal)
-                attempted.assert_called_once_with(target, before)
+                self.assertEqual(attempted.call_count, 1)
+                self.assertEqual(attempted.call_args.args[:2], (target, before))
                 self.assertEqual(out, {"result": "RECOVERY_CONFLICT", "conflicts": [rel]}
                                  if racing else {"result": "ROLLED_BACK"})
                 with open(os.path.join(directory, "journal.json")) as handle:
