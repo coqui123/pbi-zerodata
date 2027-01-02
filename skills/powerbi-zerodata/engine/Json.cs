@@ -102,10 +102,10 @@ public static class J
         var a = Arr(o, name);
         if (a == null) return null;
         var list = new List<string>();
-        foreach (var item in a)
+        for (int index = 0; index < a.Count; index++)
         {
-            if (item is JsonValue v && v.TryGetValue<string>(out var s)) list.Add(s);
-            else throw new BadRequestException(name + " must be a list of strings");
+            if (a[index] is JsonValue v && v.TryGetValue<string>(out var s)) list.Add(s);
+            else throw new BadRequestException(name + "[" + index + "] must be a string");
         }
         return list;
     }
