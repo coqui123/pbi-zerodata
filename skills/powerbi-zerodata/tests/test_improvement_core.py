@@ -687,6 +687,31 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue((directory / 'journal.json').is_file())
         self.assertTrue(mirror.pending_recovery(self.ws, self.project))
 
+    def test_recovery_install_target_modified_after_link_retains_quarantine(self):
+        directory, _, _, new = self._apply_recovery_targets()
+        real_install = mirror._install_before_image
+        external = b'{"external":true}'
+        raced = []
+
+        def race(target, content, *journal_args):
+            installed = real_install(target, content, *journal_args)
+            path = Path(target)
+            quarantine, = path.parent.glob(path.name + '.pbz-restore-*')
+            path.write_bytes(external)
+            raced.append((path, quarantine))
+            return installed
+
+        with patch.object(mirror, '_install_before_image', side_effect=race):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(len(raced), 1)
+        target, quarantine = raced[0]
+        self.assertEqual(target.read_bytes(), external)
+        self.assertEqual(quarantine.read_bytes(), new)
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
     def test_recovery_preserves_unrecorded_matching_artifact(self):
         before = self.state_snapshot()
         _, project_file, _, _ = self._apply_recovery_targets()

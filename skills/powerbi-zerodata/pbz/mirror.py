@@ -1206,9 +1206,9 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                         except OSError:
                             pass
                 elif entry["before"] is None:
-                    if file_sha(quarantine) == current:
+                    if not os.path.lexists(target) and file_sha(quarantine) == current:
                         os.remove(quarantine)
-                        restored = not os.path.lexists(target)
+                        restored = True
                 else:
                     with open(os.path.join(directory, "before", entry["backup"]), "rb") as f:
                         content = f.read()
@@ -1225,9 +1225,10 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                             pass
                         raise
                     else:
-                        if installed and file_sha(quarantine) == current:
+                        if installed and file_sha(target) == entry["before"] \
+                                and file_sha(quarantine) == current:
                             os.remove(quarantine)
-                            restored = file_sha(target) == entry["before"]
+                            restored = True
             if not restored:
                 conflicts.append(entry["path"])
                 journal["state"] = "RECOVERY_REQUIRED"
