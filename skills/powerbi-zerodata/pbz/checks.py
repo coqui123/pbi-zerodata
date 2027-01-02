@@ -604,6 +604,8 @@ def run_checks(ws, project, spec: dict) -> dict:
                 "results": [{"id": f["id"], "status": "ERROR", "class": "BAD_REQUEST",
                              "field": f["path"], "note": f["message"]} for f in shape["findings"]]}
     pol = policy_mod.load(ws)
+    engine_bound = any(raw.get("kind") in ALL_KINDS - {"perf"} for raw in spec["checks"])
+    port = desktop.require_port(project) if engine_bound else None
     synthetic = _rls_synthetic(ws, project, pol)
     perf_done = []
     for index, raw in enumerate(spec.get("checks", [])):
@@ -732,7 +734,6 @@ def run_checks(ws, project, spec: dict) -> dict:
             else:
                 to_engine.append(out)
         _save_state(ws, st)
-    port = desktop.require_port(project) if (to_engine or compiles_items) else None
     reveal = []
     for c in to_engine:
         for b in c.get("by", []) or []:
@@ -819,10 +820,6 @@ def health(ws, project) -> dict:
 
 def probe(ws, project, table: str, columns: list[str] | None) -> dict:
     pol = policy_mod.load(ws)
-    if not spend(ws, "probes"):
-        return {"verb": "probe", "status": "BUDGET", "note": "daily probe budget reached; the user can reset it"}
-    port = desktop.require_port(project)
-    req = {"private_dir": ws.private, "port": port, "table": table, "disclosure": pol.get("disclosure", "shape")}
     model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
     matched = next((t for t in model.tables.values() if t.name == table), None)
     if matched is None:
@@ -830,6 +827,10 @@ def probe(ws, project, table: str, columns: list[str] | None) -> dict:
     if not columns and matched is None:
         raise PbzError("NOT_FOUND", "table not found in mirror")
     known = [c.name for c in matched.columns.values()] if matched is not None else []
+    port = desktop.require_port(project)
+    if not spend(ws, "probes"):
+        return {"verb": "probe", "status": "BUDGET", "note": "daily probe budget reached; the user can reset it"}
+    req = {"private_dir": ws.private, "port": port, "table": table, "disclosure": pol.get("disclosure", "shape")}
     req["columns"] = columns or known
     res = engine_call("probe", req, timeout=300)
     if not res.get("ok"):
