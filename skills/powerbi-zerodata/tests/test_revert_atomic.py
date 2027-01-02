@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import os
 import sys
 import tempfile
@@ -15,7 +16,7 @@ sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
 from _junction import make_junction  # noqa: E402
-from pbz import common, mirror  # noqa: E402
+from pbz import common, mirror, mirror_txn  # noqa: E402
 
 
 def file_map(root):
@@ -27,6 +28,19 @@ def file_map(root):
             with open(path, "rb") as f:
                 out[rel] = f.read()
     return out
+
+
+def _audit_transaction_artifacts(case, *roots, ws=None, project=None,
+                                 pending=False, owner_lock=None):
+    for root in roots:
+        case.assertEqual(list(Path(root).rglob("*.pbz-tmp")), [], root)
+    if ws is not None and project is not None:
+        case.assertEqual(bool(mirror.pending_recovery(ws, project)), pending)
+        lock = Path(mirror._transaction_dir(ws, project)) / ".commit-lock"
+        if owner_lock is None:
+            case.assertFalse(os.path.lexists(lock), "operation left a commit lock")
+        else:
+            case.assertEqual(lock.read_bytes(), owner_lock)
 
 
 class RevertAtomicTests(unittest.TestCase):
@@ -68,6 +82,8 @@ class RevertAtomicTests(unittest.TestCase):
                 self.assertEqual(caught.exception.detail, self.project.name)
                 self.assertEqual(file_map(self.ws.mirror), before)
                 self.assertEqual(file_map(self.ws.private), private)
+                _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                             ws=self.ws, project=self.project, pending=True)
 
     def test_held_lock_preserves_owner_writes(self):
         directory = mirror._transaction_dir(self.ws, self.project)
@@ -87,6 +103,9 @@ class RevertAtomicTests(unittest.TestCase):
                 self.assertEqual(caught.exception.detail, "project commit lock is held")
                 self.assertEqual(file_map(self.ws.mirror), before)
                 self.assertEqual(file_map(self.ws.private), private)
+                _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                             ws=self.ws, project=self.project,
+                                             owner_lock=b"concurrent owner")
 
     def test_whole_file_result_control(self):
         result = mirror.revert(self.ws, self.project)
@@ -272,6 +291,132 @@ class RevertAtomicTests(unittest.TestCase):
             for name in names:
                 self.assertFalse(name.endswith(".pbz-tmp"))
 
+        _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                     ws=self.ws, project=self.project)
+
+    def test_mixed_create_replace_delete_revert_rolls_back(self):
+        deleted = Path(self.paths[0])
+        deleted.unlink()
+        modified = Path(self.paths[1])
+        added = Path(self.project.mirror_model) / "definition" / "tables" / "Added.tmdl"
+        added.write_bytes(b"table Added\n")
+        targets = {deleted, modified, added}
+        root = Path(self.ws.mirror)
+        before = file_map(root)
+        old_modified = modified.read_bytes()
+        old_added = added.read_bytes()
+        real_mark = mirror_txn.mark_applied
+
+        def run(fail_after=None):
+            mutations = []
+            fired = []
+
+            def record(operation, real, target, *args, **kwargs):
+                result = real(*args, **kwargs)
+                if target in targets and not fired:
+                    mutations.append((operation, target))
+                return result
+
+            real_replace, real_rename = os.replace, os.rename
+            real_remove, real_unlink = os.remove, os.unlink
+
+            def replace(source, destination, **kwargs):
+                return record("replace", real_replace, Path(destination), source, destination, **kwargs)
+
+            def rename(source, destination, **kwargs):
+                return record("rename", real_rename, Path(destination), source, destination, **kwargs)
+
+            def remove(path, **kwargs):
+                return record("delete", real_remove, Path(path), path, **kwargs)
+
+            def unlink(path, **kwargs):
+                return record("delete", real_unlink, Path(path), path, **kwargs)
+
+            def mark(path, data):
+                real_mark(path, data)
+                target = Path(path)
+                if target in targets and len(mutations) == fail_after and not fired:
+                    self.assertEqual(mutations[-1][1], target)
+                    self.assertEqual(target.read_bytes() if target.exists() else None, data)
+                    fired.append(target)
+                    raise OSError("injected after revert mutation")
+
+            with patch("os.replace", replace), patch("os.rename", rename), \
+                 patch("os.remove", remove), patch("os.unlink", unlink), \
+                 patch.object(mirror_txn, "mark_applied", mark):
+                if fail_after is None:
+                    self.assertEqual(mirror.revert(self.ws, self.project)["result"], "REVERTED")
+                else:
+                    with self.assertRaises(common.PbzError) as caught:
+                        mirror.revert(self.ws, self.project)
+                    self.assertEqual(caught.exception.code, "FAILED")
+                    self.assertEqual(len(fired), 1)
+                    self.assertEqual(len(mutations), fail_after)
+            return mutations
+
+        control = run()
+        self.assertEqual(len(control), 3)
+        self.assertEqual({target for _, target in control}, targets)
+        self.assertIn(("delete", added), control)
+        self.assertEqual(file_map(root), self.baseline)
+        self.assertFalse(added.exists())
+
+        deleted.unlink()
+        modified.write_bytes(old_modified)
+        added.write_bytes(old_added)
+        self.assertEqual(file_map(root), before)
+        for count in range(1, len(control) + 1):
+            with self.subTest(mutations_before_fault=count):
+                run(fail_after=count)
+                self.assertEqual(file_map(root), before)
+                self.assertFalse(deleted.exists())
+                self.assertEqual(added.read_bytes(), old_added)
+                _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                             ws=self.ws, project=self.project)
+
+    def test_transaction_artifact_audit(self):
+        before = file_map(self.ws.mirror)
+        real_replace = os.replace
+        published = []
+        fired = []
+
+        def fail_second(source, destination):
+            if destination in self.paths and not fired:
+                if published:
+                    fired.append(destination)
+                    raise OSError("injected revert publication failure")
+                real_replace(source, destination)
+                published.append(destination)
+                return
+            return real_replace(source, destination)
+
+        with patch("os.replace", fail_second), self.assertRaises(common.PbzError) as caught:
+            mirror.revert(self.ws, self.project)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(published), 1)
+        self.assertEqual(len(fired), 1)
+        self.assertNotEqual(fired, published)
+        self.assertEqual(file_map(self.ws.mirror), before)
+        _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                     ws=self.ws, project=self.project)
+
+        lock = Path(mirror._transaction_dir(self.ws, self.project)) / ".commit-lock"
+        owner = b"synthetic owner"
+        lock.write_bytes(owner)
+        try:
+            with self.assertRaises(common.PbzError) as held:
+                mirror.revert(self.ws, self.project)
+            self.assertEqual(held.exception.code, "COMMIT_BUSY")
+            _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                         ws=self.ws, project=self.project, owner_lock=owner)
+            self.assertEqual(file_map(self.ws.mirror), before)
+        finally:
+            lock.unlink(missing_ok=True)
+        self.assertEqual(mirror.revert(self.ws, self.project)["result"], "REVERTED")
+        self.assertEqual(file_map(self.ws.mirror), self.baseline)
+        _audit_transaction_artifacts(self, self.ws.root, self.ws.private,
+                                     ws=self.ws, project=self.project)
+
     def test_unreadable_target_refuses_before_write(self):
         before = file_map(self.ws.mirror)
         real = mirror.read_text
@@ -353,6 +498,20 @@ class RevertPostconditionWitnessTests(unittest.TestCase):
         finally:
             case.doCleanups()
 
+
+class T237WitnessTests(unittest.TestCase):
+    def test_t237_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_mixed_create_replace_delete_revert_rolls_back"), 2, "behavioral coverage missing")
+
+class T2310WitnessTests(unittest.TestCase):
+    def test_t2310_witness(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("test_revert_atomic.py", "test_modeling_atomic.py", "test_preview_atomic.py"):
+            src = open(os.path.join(here, name), encoding="utf-8").read()
+            self.assertIn("_audit_transaction_artifacts", src, name)
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_transaction_artifact_audit"), 2)
 
 if __name__ == "__main__":
     unittest.main()

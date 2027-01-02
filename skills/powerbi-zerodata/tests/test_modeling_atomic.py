@@ -13,9 +13,11 @@ from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
+sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 from pbz import common, modeling, rename  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+from test_revert_atomic import _audit_transaction_artifacts  # noqa: E402
 
 
 def _write(path: str, text: str) -> None:
@@ -191,6 +193,7 @@ class ModelingAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FAILED")
         self._assert_causal(calls, before, ws.mirror, eligible)
         self.assertEqual(_bytes(ws.mirror), before)
+        _audit_transaction_artifacts(self, ws.mirror)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
     def test_format_files_include_database(self):
@@ -246,6 +249,7 @@ class ModelingAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FAILED")
         self._assert_causal(calls, before, ws.mirror, eligible)
         self.assertEqual(_bytes(ws.mirror), before)
+        _audit_transaction_artifacts(self, ws.mirror)
         text = Path(os.path.join(mdef, "functions.tmdl")).read_text(encoding="utf-8")
         sales = Path(os.path.join(mdef, "tables", "Sales.tmdl")).read_text(encoding="utf-8")
         self.assertIn("AddOne", text)
