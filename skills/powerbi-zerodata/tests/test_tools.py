@@ -5,18 +5,25 @@ Run: python tests/test_tools.py
 from __future__ import annotations
 
 import json
+import ntpath
 import os
+import socket
+import subprocess
+import urllib.request
 import shutil
 import sys
 import tempfile
 import unittest
+import urllib.request
+from contextlib import contextmanager
 from copy import copy, deepcopy
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import changes, common, docs, mirror, pa, rename, similar, tmdl, validate  # noqa: E402
+from pbz import changes, common, desktop, docs, engine, mirror, pa, rename, similar, tmdl, validate  # noqa: E402
 
 SECRETS = ["Zed Quill", "jane.doe@example.invalid", "CANARY-TOOLS-SECRET", "918273"]
 
@@ -380,9 +387,91 @@ def apply_changes(ws, project):
 
 
 def push_changes(ws, project, check):
-    with patch.object(validate, "run_stage", return_value=[]):
+    # Synthetic fixture push assumes the project is closed.
+    with patch.object(validate, "run_stage", return_value=[]), \
+            patch.object(desktop, "find_instance", return_value=None):
         out = mirror.push(ws, project)
     check(out.get("result") == "PUSHED", f"push failed: {out}")
+
+
+@contextmanager
+def _offline_guard(case, *, expected_blocked=(), expected_allowed=()):
+    blocked, allowed = [], []
+    real_popen, real_run = subprocess.Popen, subprocess.run
+    inside_run = False
+    # Pin both launch paths to existing fixture files so existence checks
+    # cannot bypass the launch boundary.
+    fixture = Path(__file__).resolve().parent / "fixture" / "Canary.SemanticModel" / "definition"
+    engine_exe, bridge = fixture / "model.tmdl", fixture / "database.tmdl"
+    case.assertTrue(engine_exe.is_file())
+    case.assertTrue(bridge.is_file())
+
+    def deny(symbol):
+        def blocked_call(*args, **kwargs):
+            blocked.append(symbol)
+            raise AssertionError(f"offline scenario called {symbol}")
+        return blocked_call
+
+    def guard_process(symbol, real):
+        def invoke(*args, **kwargs):
+            nonlocal inside_run
+            command = args[0] if args else kwargs["args"]
+            argv = (command,) if isinstance(command, (str, bytes, os.PathLike)) else tuple(command)
+            executable = kwargs.get("executable") or argv[0]
+            exe = os.path.normcase(os.path.abspath(os.fsdecode(executable)))
+            shell = ntpath.basename(os.fsdecode(executable)).lower()
+            is_probe = (shell in {"pwsh", "pwsh.exe", "powershell", "powershell.exe"}
+                        and any(os.fsdecode(arg).lower() == "-noprofile" for arg in argv[1:]))
+            if exe in {os.path.normcase(str(engine_exe)), os.path.normcase(str(bridge))} or is_probe:
+                deny(symbol)()
+            nested = inside_run
+            if not nested:
+                allowed.append((symbol, argv))
+            inside_run = nested or symbol == "subprocess.run"
+            try:
+                return real(*args, **kwargs)
+            finally:
+                inside_run = nested
+        return invoke
+
+    try:
+        with patch.object(engine, "ENGINE_EXE", engine_exe), patch.object(desktop, "BRIDGE", str(bridge)), \
+                patch.object(subprocess, "Popen", guard_process("subprocess.Popen", real_popen)), \
+                patch.object(subprocess, "run", guard_process("subprocess.run", real_run)), \
+                patch.object(urllib.request, "urlopen", deny("urllib.request.urlopen")), \
+                patch.object(urllib.request, "build_opener", deny("urllib.request.build_opener")), \
+                patch.object(socket, "create_connection", deny("socket.create_connection")):
+            yield
+    finally:
+        case.assertEqual(blocked, list(expected_blocked))
+        case.assertEqual(allowed, list(expected_allowed))
+
+
+class OfflineGuardTests(unittest.TestCase):
+    def test_guard_blocks_all_five_boundaries(self):
+        controls = {
+            "subprocess.Popen": lambda: subprocess.Popen([engine.ENGINE_EXE]),
+            "subprocess.run": lambda: subprocess.run([desktop.BRIDGE]),
+            "urllib.request.urlopen": lambda: urllib.request.urlopen("https://example.invalid"),
+            "urllib.request.build_opener": lambda: urllib.request.build_opener(),
+            "socket.create_connection": lambda: socket.create_connection(("example.invalid", 443)),
+        }
+        for symbol, invoke in controls.items():
+            with self.subTest(symbol=symbol), _offline_guard(self, expected_blocked=(symbol,)):
+                with self.assertRaisesRegex(AssertionError, "offline scenario called"):
+                    invoke()
+
+    def test_guard_blocks_powershell_probe(self):
+        for symbol, launch in (("subprocess.Popen", "Popen"), ("subprocess.run", "run")):
+            with self.subTest(symbol=symbol), _offline_guard(self, expected_blocked=(symbol,)):
+                with self.assertRaisesRegex(AssertionError, "offline scenario called"):
+                    getattr(subprocess, launch)(["powershell.exe", "-NoProfile", "-Command", "exit"])
+
+    def test_guard_allows_unrelated_subprocess_once(self):
+        argv = (sys.executable, "-c", "print('synthetic control')")
+        with _offline_guard(self, expected_allowed=(("subprocess.run", argv),)):
+            result = subprocess.run(argv, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, "synthetic control\n")
 
 
 class ToolsTests(unittest.TestCase):
@@ -422,10 +511,14 @@ class ToolsTests(unittest.TestCase):
             self.check(s not in seen, f"SECRET LEAK: {s!r}")
         self.assertFalse(self.fails, "\n".join(self.fails))
 
+    def _run_offline(self, call, *args, **kwargs):
+        with _offline_guard(self):
+            return call(*args, **kwargs)
+
     def _collect_similar(self):
         ws, project = self.ws, self.project
         check, keep = self.check, self.keep
-        sim = keep(similar.run(ws, project))
+        sim = keep(self._run_offline(similar.run, ws, project))
         ident = [set(g["measures"]) for g in sim["identical"]]
         check({"[Total Hours]", "[Total Hours Copy]"} in ident, f"identical group: {sim['identical']}")
         check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]", "uncertain": False} in sim["aliases"],
@@ -439,7 +532,7 @@ class ToolsTests(unittest.TestCase):
               "identical measures also listed as a fuzzy pair")
         check(not any("[Odd Ratio]" in (p["a"], p["b"]) and "[Hours Alias]" in (p["a"], p["b"]) for p in sim["pairs"]),
               "dependent pair listed")
-        check_calculate_wrap_alias(self.tmp, check)
+        self._run_offline(check_calculate_wrap_alias, self.tmp, check)
 
     def test_body_matches(self):
         check_body_matches()
@@ -457,12 +550,12 @@ class ToolsTests(unittest.TestCase):
         check, keep = self.check, self.keep
 
         # Nothing pending right after pull
-        ch = keep(changes.run(ws, project))
+        ch = keep(self._run_offline(changes.run, ws, project))
         check(ch.get("result") == "NO_CHANGES", f"fresh pull not clean: {ch}")
 
         apply_changes(ws, project)
 
-        ch = keep(changes.run(ws, project, "last", "mirror"))
+        ch = keep(self._run_offline(changes.run, ws, project, "last", "mirror"))
         check(ch.get("result") == "CHANGED", f"changes result: {ch.get('result')}")
         model = {(r["kind"], r["name"]): r for r in ch.get("model", [])}
         report = ch.get("report", [])
@@ -503,9 +596,9 @@ class ToolsTests(unittest.TestCase):
         # push, then the same changes appear between the pull and push snapshots
         # report validator needs a Desktop-made report; covered in e2e
         push_changes(ws, project, check)
-        snaps = keep(changes.list_snapshots(ws, project))["snapshots"]
+        snaps = keep(self._run_offline(changes.list_snapshots, ws, project))["snapshots"]
         check([s["event"] for s in snaps][-2:] == ["pull", "push"], f"snapshots: {snaps}")
-        ch2 = keep(changes.run(ws, project, "previous", "last"))
+        ch2 = keep(self._run_offline(changes.run, ws, project, "previous", "last"))
         check({(r["kind"], r["name"], r["status"]) for r in ch2.get("model", [])} ==
               {(r["kind"], r["name"], r["status"]) for r in ch.get("model", [])}, "previous -> last differs from pending")
 
@@ -522,7 +615,7 @@ class ToolsTests(unittest.TestCase):
               "previous -> last model records differ from pending beyond impact")
         check(normalized(ch2.get("report", [])) == normalized(ch.get("report", [])),
               "previous -> last report records differ from pending")
-        check(keep(changes.run(ws, project))["result"] == "NO_CHANGES", "pending changes after push")
+        check(keep(self._run_offline(changes.run, ws, project))["result"] == "NO_CHANGES", "pending changes after push")
         self._assert_checks()
 
     def _collect_docs(self):
@@ -535,7 +628,7 @@ class ToolsTests(unittest.TestCase):
         push_changes(ws, project, check)
 
         for fmt in ("md", "html", "json"):
-            d = keep(docs.run(ws, project, fmt))
+            d = keep(self._run_offline(docs.run, ws, project, fmt))
             path = os.path.join(root, *d["file"].split("/"))
             check(os.path.exists(path), f"docs {fmt} not written")
             with open(path, encoding="utf-8") as handle:
@@ -548,7 +641,7 @@ class ToolsTests(unittest.TestCase):
                       "html docs has scripts or external links")
             if fmt == "md":
                 check("erDiagram" in text and "OData.Feed" in text and "Kept" in text, "md docs missing ER diagram or M summary")
-        d = keep(docs.run(ws, project, "md", dax=True))
+        d = keep(self._run_offline(docs.run, ws, project, "md", dax=True))
         with open(os.path.join(root, *d["file"].split("/")), encoding="utf-8") as handle:
             text = handle.read()
         outputs.append(text)
@@ -610,7 +703,7 @@ class ToolsTests(unittest.TestCase):
         right = [Record("same", key, key) for key in ("first", "second", "unused")]
         left = [Record("left", "second", None), Record("left", None, "first"),
                 Record("left", None, "missing")]
-        pairs, removed, added = changes._match(
+        pairs, removed, added = self._run_offline(changes._match,
             left, right, [lambda row: row.primary, lambda row: row.secondary])
         with self.subTest("equal records retain unmatched positions"):
             self.assertEqual([(a.primary, a.secondary, b.primary) for a, b in pairs],
@@ -636,7 +729,7 @@ class ToolsTests(unittest.TestCase):
         Counting.calls = 0
         counted_left = [Counting(i) for i in reversed(range(50))]
         counted_right = [Counting(i) for i in range(50)]
-        counted_pairs, counted_removed, counted_added = changes._match(
+        counted_pairs, counted_removed, counted_added = self._run_offline(changes._match,
             counted_left, counted_right, [lambda row: row.key])
         with self.subTest("matching performs no record equality scans"):
             self.assertEqual(len(counted_pairs), 50)
@@ -650,9 +743,9 @@ class ToolsTests(unittest.TestCase):
             return record[0]
 
         with self.subTest("unique pass followed by duplicate matching"):
-            self.assertEqual(changes._match(left, right, [(key, True)]),
+            self.assertEqual(self._run_offline(changes._match, left, right, [(key, True)]),
                              ([(left[2], right[2])], left[:2] + left[3:], right[:2] + right[3:]))
-            self.assertEqual(changes._match(left, right, [(key, True), key]),
+            self.assertEqual(self._run_offline(changes._match, left, right, [(key, True), key]),
                              ([(left[2], right[2]), (left[0], right[0]), (left[1], right[1]),
                                (left[3], right[3]), (left[4], right[5])], [left[5]], [right[4]]))
 
@@ -660,7 +753,7 @@ class ToolsTests(unittest.TestCase):
 def main() -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite(loader.loadTestsFromTestCase(case)
-                               for case in (ToolsTests, ToolsDiscoverabilityProbeTests))
+                               for case in (ToolsTests, ToolsDiscoverabilityProbeTests, OfflineGuardTests))
     result = unittest.TextTestRunner().run(suite)
     return 0 if result.wasSuccessful() else 1
 
