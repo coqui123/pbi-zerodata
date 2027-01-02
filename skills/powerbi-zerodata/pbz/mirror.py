@@ -6,7 +6,6 @@ import copy
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 import difflib
-import glob
 import hashlib
 import json
 import os
@@ -1054,6 +1053,16 @@ def _restore_quarantine(quarantine, target) -> bool:
         os.link(quarantine, target)
     except FileExistsError:
         return False
+    try:
+        target_info = os.lstat(target)
+        quarantine_info = os.lstat(quarantine)
+        if (not target_info.st_ino or not quarantine_info.st_ino
+                or not stat.S_ISREG(target_info.st_mode) or not stat.S_ISREG(quarantine_info.st_mode)
+                or _reparse_link(target) or _reparse_link(quarantine)
+                or not os.path.samestat(target_info, quarantine_info)):
+            return False
+    except OSError:
+        return False
     os.unlink(quarantine)
     return True
 
@@ -1167,14 +1176,31 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                 return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
         owned_names = set()
         recorded = entry.get("quarantines")
+        parent, basename = os.path.split(target)
+        prefix = basename + ".pbz-restore-"
         if isinstance(recorded, list):
-            prefix = os.path.basename(target) + ".pbz-restore-"
             for name in recorded:
                 if isinstance(name, str) and name.startswith(prefix) and len(name) == len(prefix) + 32 \
                         and all(char in "0123456789abcdef" for char in name[len(prefix):]):
                     owned_names.add(name)
-        unowned = False
-        for artifact in glob.glob(glob.escape(target) + ".pbz-restore-*"):
+        artifacts = []
+        scan_failed = False
+        normalized_prefix = os.path.normcase(prefix)
+        try:
+            try:
+                entries = os.scandir(parent)
+            except FileNotFoundError:
+                pass
+            else:
+                with entries as iterator:
+                    artifacts = [item.name for item in iterator
+                                 if os.path.normcase(item.name).startswith(normalized_prefix)]
+        except OSError:
+            artifacts = []
+            scan_failed = True
+        unowned = scan_failed
+        for name in artifacts:
+            artifact = os.path.join(parent, name)
             try:
                 info = os.lstat(artifact)
             except FileNotFoundError:
@@ -1185,13 +1211,13 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
             digest = file_sha(artifact)
             if digest is None:
                 continue
-            if os.path.basename(artifact) in owned_names and digest in (entry["before"], entry["after"]):
+            if name in owned_names and digest in (entry["before"], entry["after"]):
                 os.unlink(artifact)
             else:
                 unowned = True
         if unowned:
             conflicts.append(entry["path"])
-            if not preserve_external:
+            if scan_failed or not preserve_external:
                 journal["state"] = "RECOVERY_REQUIRED"
                 _journal_save(directory, journal)
                 return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}

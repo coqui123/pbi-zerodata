@@ -506,6 +506,103 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
         self.assertEqual(self.state_snapshot(), before)
 
+    def _assert_recovery_preserves_artifact_on_scan_error(self, error, *, during_open=False):
+        before = self.state_snapshot()
+        directory, target, _, _ = self._apply_recovery_targets()
+        artifact = target.with_name(target.name + '.pbz-restore-' + 'a' * 32)
+        artifact.write_bytes(b'{"old":true}')
+        journal = directory / 'journal.json'
+        real_scandir = os.scandir
+
+        @contextlib.contextmanager
+        def failing_scan():
+            def entries():
+                if isinstance(error, PermissionError):
+                    yield SimpleNamespace(name=artifact.name)
+                raise error
+
+            yield entries()
+
+        def scandir(path):
+            if path != str(target.parent):
+                return real_scandir(path)
+            if during_open:
+                raise error
+            return failing_scan()
+
+        with patch.object(mirror.os, 'scandir', side_effect=scandir):
+            result = mirror.recover(self.ws, self.project)
+
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(json.loads(journal.read_text(encoding='utf-8'))['state'], 'RECOVERY_REQUIRED')
+        self.assertEqual(artifact.read_bytes(), b'{"old":true}')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        artifact.unlink()
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+
+    def test_recovery_fails_closed_when_scandir_open_is_denied(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(PermissionError(), during_open=True)
+
+    def test_recovery_fails_closed_when_scandir_iteration_is_denied(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(PermissionError())
+
+    def test_recovery_fails_closed_when_scandir_iteration_loses_parent(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(FileNotFoundError())
+
+    def test_recovery_preserves_case_differing_artifact(self):
+        _, target, _, _ = self._apply_recovery_targets()
+        artifact = target.with_name(target.name.upper() + '.pbz-restore-' + 'a' * 32)
+        artifact.write_bytes(b'{"old":true}')
+
+        # Exercise case-insensitive normcase matching on POSIX too.
+        normcase = contextlib.nullcontext() if os.name == 'nt' else patch.object(
+            mirror.os.path, 'normcase', side_effect=str.casefold)
+        with normcase:
+            result = mirror.recover(self.ws, self.project)
+
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(artifact.read_bytes(), b'{"old":true}')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def test_restore_quarantine_preserves_replacement_after_link(self):
+        quarantine = self.root / 'quarantine'
+        target = self.root / 'target'
+        quarantine.write_bytes(b'quarantined')
+        real_link = os.link
+
+        def link_then_replace(source, destination):
+            real_link(source, destination)
+            destination.unlink()
+            destination.write_bytes(b'external')
+
+        with patch.object(mirror.os, 'link', side_effect=link_then_replace):
+            self.assertIs(mirror._restore_quarantine(quarantine, target), False)
+
+        self.assertEqual(quarantine.read_bytes(), b'quarantined')
+        self.assertEqual(target.read_bytes(), b'external')
+
+    def test_restore_quarantine_preserves_link_when_lstat_fails(self):
+        quarantine = self.root / 'quarantine'
+        target = self.root / 'target'
+        quarantine.write_bytes(b'quarantined')
+        real_lstat = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path in (target, quarantine):
+                raise OSError('synthetic verification fault')
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(mirror.os, 'lstat', side_effect=lstat):
+            self.assertIs(mirror._restore_quarantine(quarantine, target), False)
+
+        self.assertEqual(quarantine.read_bytes(), b'quarantined')
+        self.assertEqual(target.read_bytes(), b'quarantined')
+        self.assertTrue(target.samefile(quarantine))
+
     def test_restore_quarantine_never_overwrites(self):
         quarantine = self.root / 'quarantine'
         target = self.root / 'target'
