@@ -804,4 +804,8 @@ class MonolithHygieneProbeTests(__import__("unittest").TestCase):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    status = main()
+    if status == 0:
+        coverage = unittest.defaultTestLoader.loadTestsFromTestCase(ConsumerDiscoveryTests)
+        status = int(not unittest.TextTestRunner().run(coverage).wasSuccessful())
+    raise SystemExit(status)
