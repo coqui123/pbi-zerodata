@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import ci_hosted_metrics
 import ci_weights
 from ci_manifest import allocate, load
 from ci_weights import compute_weights, apply_weights, load_reports
@@ -388,6 +389,70 @@ class CiWeightsExclusionTests(unittest.TestCase):
         counts = ci_weights.sample_counts(reports)
         self.assertEqual(counts, {'a': 2})
         self.assertEqual(total_rows - sum(counts.values()), 4)
+
+
+# PKG-T4-05 R04-7: hosted metrics record and validate supplied billing evidence.
+class CiHostedBillingEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.run_data = dict(
+            status='completed', conclusion='success', id=42, run_attempt=2,
+            head_sha='a' * 40, created_at='2027-01-02T11:50:00Z',
+            run_started_at='2027-01-02T11:55:00Z',
+        )
+        self.jobs = [dict(
+            status='completed', conclusion='success', id=7, run_id=42, run_attempt=2,
+            head_sha='a' * 40, name='offline', started_at='2027-01-02T11:56:00Z',
+            completed_at='2027-01-02T11:59:00Z',
+        )]
+        self.evidence = dict(
+            minutes=3, source='billing-export-2027-01', observed_at='2027-01-02T12:00:00Z',
+            run_id=42, attempt=2,
+        )
+
+    def test_legacy_billed_minutes(self):
+        result = ci_hosted_metrics.metrics(self.run_data, self.jobs, 3)
+        self.assertEqual(result['billed_minutes'], 3)
+        self.assertEqual(result['billing_evidence'], dict(
+            minutes=3, source=None, observed_at=None, run_id=None, attempt=None,
+            verification='legacy_supplied_unverified',
+        ))
+
+    def test_structured_billing_evidence(self):
+        expected = dict(self.evidence, verification='supplied_not_independently_verified')
+        result = ci_hosted_metrics.metrics(
+            self.run_data, self.jobs, 3, billing_evidence=self.evidence,
+        )
+        self.assertEqual(result['billing_evidence'], expected)
+
+    def test_rejects_invalid_billing_evidence(self):
+        cases = [
+            ('wrong run_id', dict(self.evidence, run_id=43)),
+            ('wrong attempt', dict(self.evidence, attempt=1)),
+            ('mismatched minutes', dict(self.evidence, minutes=4)),
+            ('boolean minutes', dict(self.evidence, minutes=True)),
+            ('boolean run_id', dict(self.evidence, run_id=True)),
+            ('blank source', dict(self.evidence, source='   ')),
+            ('naive timestamp', dict(self.evidence, observed_at='2027-01-02T12:00:00')),
+            ('extra key', dict(self.evidence, extra='unexpected')),
+        ]
+        missing_source = self.evidence.copy()
+        del missing_source['source']
+        cases.append(('missing source', missing_source))
+        for case, evidence in cases:
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                ci_hosted_metrics.metrics(
+                    self.run_data, self.jobs, 3, billing_evidence=evidence,
+                )
+
+    def test_cli_rejects_partial_billing_evidence(self):
+        argv = ['ci_hosted_metrics.py', 'owner/repo', '42',
+                '--observed-billed-minutes', '3', '--billing-source', 'x']
+        with patch.object(sys, 'argv', argv), \
+                patch.object(ci_hosted_metrics.subprocess, 'check_output') as check_output, \
+                self.assertRaises(SystemExit) as caught:
+            ci_hosted_metrics.main()
+        self.assertEqual(caught.exception.code, 2)
+        check_output.assert_not_called()
 
 
 if __name__ == '__main__':
