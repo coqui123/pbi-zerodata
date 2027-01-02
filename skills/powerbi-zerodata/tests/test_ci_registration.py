@@ -28151,6 +28151,78 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[3] / '.github/workflows/offline-shadow.yml'
         return path.read_text(encoding='utf-8')
 
+    # W02-7: pin the dispatch inputs and validated setup-to-consumer wiring.
+    def test_w02_7_dispatch_inputs(self):
+        inputs = self._shadow_text().split('    inputs:\n', 1)[1]
+        count = re.search(r'(?m)^      shard_count:\n((?:        .*\n)+)', inputs)
+        self.assertIsNotNone(count)
+        self.assertIn('type: choice', count[1])
+        self.assertRegex(count[1], r"(?m)^        default: ['\"]?2['\"]?$")
+        options = re.search(r'(?m)^        options:([^\n]*)(\n(?:          - .*\n?)+)?', count[1])
+        self.assertIsNotNone(options)
+        self.assertEqual(re.findall(r'[0-9]+', options[0]), ['2', '3', '4'])
+        canary = re.search(r'(?m)^      canary_shard:\n((?:        .*\n)+)', inputs)
+        self.assertIsNotNone(canary)
+        self.assertIn('type: string', canary[1])
+        self.assertRegex(canary[1], r"""(?m)^        default: (?:''|"")$""")
+
+    def test_w02_7_setup_validates_environment_inputs(self):
+        text = self._shadow_text()
+        jobs = self._shadow_steps(text)
+        self.assertIn('setup', jobs.keys())
+        setup = re.search(r'(?ms)^  setup:\n.*?(?=^  \S|\Z)', text)[0]
+        self.assertIn("    if: inputs.mode == 'sharded'", setup)
+        validators = [step for step in jobs['setup'] if 'GITHUB_OUTPUT' in step.get('run', '')]
+        validator = self._one(validators, lambda step: 'shards' in step['run'], 'shard setup')
+        run = validator['run']
+        for field in ('shard_count', 'canary_shard'):
+            with self.subTest(field=field):
+                env = re.search(r'(?m)^\s*([A-Z][A-Z0-9_]*):\s*\$\{\{\s*inputs\.'
+                                + field + r'\s*\}\}', text)
+                self.assertIsNotNone(env)
+                self.assertIn(env[1], run)
+                self.assertNotIn('inputs.' + field, run)
+        self.assertRegex(run, r"""['"]?2['"]?\s*[|,]\s*['"]?3['"]?\s*[|,]\s*['"]?4['"]?""")
+        self.assertIn('^(0|[1-9][0-9]*)$', run)
+
+    def test_w02_7_shard_consumes_validated_setup(self):
+        text = self._shadow_text()
+        shard = re.search(r'(?ms)^  shard:\n.*?(?=^  \S|\Z)', text)[0]
+        self.assertIn('    needs: [build-engine, setup]\n', shard)
+        self.assertIn("    if: ${{ !cancelled() && inputs.mode == 'sharded' && "
+                      "needs.setup.result == 'success' && "
+                      "(inputs.cold_cache || needs.build-engine.result == 'success') }}\n", shard)
+        self.assertIn('fromJSON(needs.setup.outputs.shards)', shard)
+        executor = self._executor(self._shadow_steps(text)['shard'])
+        self.assertRegex(executor['run'], r'--shards\s+["\']?\$\{\{\s*needs\.setup\.outputs\.[\w-]+\s*\}\}')
+
+    def test_w02_7_aggregate_consumes_validated_count(self):
+        text = self._shadow_text()
+        aggregate = re.search(r'(?ms)^  aggregate:\n.*?(?=^  \S|\Z)', text)[0]
+        self.assertIn('    needs: [reference, shard, setup]\n', aggregate)
+        self.assertIn('    if: always()\n', aggregate)
+        self.assertIn('needs.setup.result', aggregate)
+        self.assertIn('needs.shard.result', aggregate)
+        jobs = self._shadow_steps(text)
+        run = self._executor(jobs['shard'])['run']
+        count = re.search(r'--shards\s+["\']?(\$\{\{\s*needs\.setup\.outputs\.[\w-]+\s*\}\})', run)
+        self.assertIsNotNone(count)
+        equivalence = self._one(jobs['aggregate'], lambda step: '--shards-only' in step.get('run', ''),
+                                'sharded equivalence')
+        self.assertRegex(equivalence['run'], r'--expected-shards\s+["\']?' + re.escape(count[1]))
+
+    def test_w02_7_serial_reference(self):
+        text = self._shadow_text()
+        reference = re.search(r'(?ms)^  reference:\n.*?(?=^  \S|\Z)', text)[0]
+        self.assertIn("    if: inputs.mode == 'serial'\n", reference)
+        jobs = self._shadow_steps(text)
+        self.assertEqual(self._executor(jobs['reference'])['run'],
+                         'python tests/run_offline.py --report ci-results/serial.json --output-root "${{ runner.temp }}"')
+        serial = self._one(jobs['aggregate'], lambda step: '--serial-only' in step.get('run', ''),
+                           'serial equivalence')
+        self.assertEqual(serial['run'],
+                         'python skills/powerbi-zerodata/tests/ci_equivalence.py --serial-only evidence')
+
     @staticmethod
     def _workflow_text(name):
         path = Path(__file__).resolve().parents[3] / '.github/workflows' / name
