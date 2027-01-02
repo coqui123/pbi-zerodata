@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import math
@@ -247,6 +248,7 @@ def _state_path(ws) -> str:
 _STATE_MALFORMED = "checks state is malformed"
 
 LEDGER_DAYS = 30
+LOCK_TIMEOUT_SECONDS = 120
 DAILY = {"checks": ("session_checks", 300), "probes": ("probes_per_day", 100),
          "snapshot_queries": ("snapshot_queries_per_day", 200), "smoke": ("smoke_runs_per_day", 50)}
 
@@ -325,18 +327,34 @@ def _load_state(ws) -> dict:
     return st
 
 
-def _lock_fd(fd: int) -> None:
+_LOCK_CONTENTION = (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+
+
+def _wait_for_lock(deadline, detail):
+    if time.monotonic() >= deadline:
+        raise PbzError("COMMIT_BUSY", detail) from None
+    time.sleep(0.02)
+    if time.monotonic() >= deadline:
+        raise PbzError("COMMIT_BUSY", detail) from None
+
+
+def _lock_fd(fd: int, timeout=None) -> None:
+    deadline = time.monotonic() + (LOCK_TIMEOUT_SECONDS if timeout is None else timeout)
     os.lseek(fd, 0, os.SEEK_SET)
     if os.name == "nt":
         import msvcrt
-        while True:
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                time.sleep(0.02)
-    import fcntl
-    fcntl.flock(fd, fcntl.LOCK_EX)
+        lock, args = msvcrt.locking, (fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        lock, args = fcntl.flock, (fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    while True:
+        try:
+            lock(*args)
+            return
+        except OSError as error:
+            if error.errno not in _LOCK_CONTENTION:
+                raise
+            _wait_for_lock(deadline, "checks lock timed out")
 
 
 def _unlock_fd(fd: int) -> None:
@@ -432,6 +450,20 @@ def budget_status(ws, kind: str) -> dict:
         used = _counter(st, kind)
         limit = int(budgets.get(key, default))
         return {"used_today": used, "limit": limit, "remaining": max(0, limit - used)}
+
+
+def reset_budget(ws, kind: str) -> dict:
+    if not isinstance(kind, str) or kind not in DAILY:
+        raise PbzError("BAD_REQUEST", "unknown budget kind")
+    budgets = policy_mod.load(ws).get("budgets", {})
+    with _StateLock(ws):
+        st = _load_state(ws)
+        _counter(st, kind)
+        key, default = DAILY[kind]
+        limit = int(budgets.get(key, default))
+        st[kind] = 0
+        _save_state(ws, st)
+        return {"used_today": 0, "limit": limit, "remaining": limit}
 
 
 def _literal_values(toks) -> set[str]:
@@ -1481,7 +1513,8 @@ def _snapshot_optional_hash(path):
         return None
 
 
-def _snapshot_open_lock(path, readonly=False, *, mode=None):
+def _snapshot_open_lock(path, readonly=False, *, mode=None, timeout=None):
+    deadline = time.monotonic() + (LOCK_TIMEOUT_SECONDS if timeout is None else timeout)
     if mode in ("shared", "try_shared", "try_exclusive"):
         exclusive = mode == "try_exclusive"
         if os.name != "nt":
@@ -1493,11 +1526,16 @@ def _snapshot_open_lock(path, readonly=False, *, mode=None):
                 # Shared acquisition only reads: the guard file is created by
                 # the identity step before any shared use.
                 fd = os.open(path, os.O_RDONLY)
-            flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            if mode != "shared":
-                flags |= fcntl.LOCK_NB
+            flags = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
             try:
-                fcntl.flock(fd, flags)
+                while True:
+                    try:
+                        fcntl.flock(fd, flags)
+                        break
+                    except OSError as error:
+                        if mode != "shared" or error.errno not in _LOCK_CONTENTION:
+                            raise
+                        _wait_for_lock(deadline, "snapshot lock timed out")
             except BaseException as error:
                 os.close(fd)
                 if mode != "shared" and isinstance(error, BlockingIOError):
@@ -1523,7 +1561,7 @@ def _snapshot_open_lock(path, readonly=False, *, mode=None):
                 raise ctypes.WinError(error)
             if mode != "shared":
                 return None
-            time.sleep(0.02)
+            _wait_for_lock(deadline, "snapshot lock timed out")
 
     if os.name == "nt":
         import ctypes
@@ -1542,11 +1580,11 @@ def _snapshot_open_lock(path, readonly=False, *, mode=None):
             error = ctypes.get_last_error()
             if error != 32:  # ERROR_SHARING_VIOLATION
                 raise ctypes.WinError(error)
-            time.sleep(0.02)
+            _wait_for_lock(deadline, "snapshot lock timed out")
 
     fd = os.open(path, os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        _lock_fd(fd)
+        _lock_fd(fd, timeout=timeout)
     except BaseException:
         os.close(fd)
         raise

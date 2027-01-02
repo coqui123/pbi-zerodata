@@ -229,6 +229,12 @@
     "test": "__main__.OfflineShadowStepStructureTests.test_w02_8_aggregate_bash_report_reject_harness",
     "reason": "bash harness executes on POSIX hosted check"
    }
+  ],
+  "improvement_core": [
+   {
+    "test": "__main__.TransactionTests.test_recovery_install_replacement_before_fstat_is_unowned",
+    "reason": "Windows exclusive descriptors prevent pathname replacement"
+   }
   ]
  },
  "posix": {}

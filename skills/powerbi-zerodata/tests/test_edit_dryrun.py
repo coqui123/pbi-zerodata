@@ -15,7 +15,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import common, filters, relate  # noqa: E402
+from pbz import bookmarks, common, filters, relate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 MODEL = "model Model\n\tculture: en-US\n\nref table Sales\n"
@@ -301,6 +301,40 @@ class EditDryRunTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
         real  # keep the import used if a later assertion wants the original
+
+    @patch("pbz.bookmarks.secrets.token_hex", return_value="0" * 20)
+    def test_partial_write_failure_rolls_back(self, _token_hex):
+        real = common.write_text
+        ws, project = self._project()
+        recorded = []
+
+        def record(path, *args, **kwargs):
+            recorded.append(os.path.relpath(path, ws.mirror))
+            return real(path, *args, **kwargs)
+
+        with patch("pbz.common.write_text", record):
+            bookmarks.add(ws, project, "Chart only", "p1", hide=["v1"])
+        paths = list(dict.fromkeys(recorded))
+        self.assertGreaterEqual(len(paths), 2)
+
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        earlier_path = Path(ws.mirror, paths[0])
+        probe = []
+
+        def fail_last(path, *args, **kwargs):
+            if os.path.relpath(path, ws.mirror) == paths[-1]:
+                probe.append(earlier_path.is_file() and earlier_path.read_bytes() != before.get(paths[0]))
+                raise OSError("disk")
+            return real(path, *args, **kwargs)
+
+        with patch("pbz.common.write_text", fail_last):
+            with self.assertRaises(PbzError) as caught:
+                bookmarks.add(ws, project, "Chart only", "p1", hide=["v1"])
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(probe, [True])
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
 
 if __name__ == "__main__":

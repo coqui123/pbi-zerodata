@@ -8,10 +8,11 @@ import errno
 import json
 import os
 import shutil
+import stat
 import sys
 import uuid
 
-from .common import (PbzError, _contained, _path_inside, read_checked, remove_file, replace_bytes, sha)
+from .common import (PbzError, _contained, _path_inside, _reparse_link, read_checked, remove_file, replace_bytes, sha)
 
 _active = ContextVar("mirror_edit", default=None)
 _entry_index = ContextVar("mirror_entry_index", default=None)
@@ -58,6 +59,11 @@ def _lookup_entry(journal, rel):
     return entry, index
 
 
+def _real_directory(info):
+    return (stat.S_ISDIR(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
 def enlist(path, before, after):
     """Record first-touch before-image and next expected version before the writer applies it."""
     active = _active.get()
@@ -74,15 +80,43 @@ def enlist(path, before, after):
         raise PbzError("RECOVERY_REQUIRED", rel)
     entry, index = _lookup_entry(journal, rel)
     if entry is None:
-        entry = {"scope": "mirror", "path": rel, "before": _hash(before),
+        entry = {"scope": "mirror", "created_dirs": [], "path": rel, "before": _hash(before),
                  "data": None if before is None else base64.b64encode(before).decode("ascii"),
                  "after": _hash(before), "applied": _hash(before)}
         journal["entries"].append(entry)
         index[str(rel)] = entry
     if entry["after"] != _hash(before):
         raise PbzError("RECOVERY_REQUIRED", rel)
+    ancestors = []
+    if after is not None:
+        parts = rel.split("/")
+        ancestors = ["/".join(parts[:end]) for end in range(1, len(parts))]
+        entry.setdefault("created_dirs", []).extend(
+            ancestor for ancestor in ancestors
+            if ancestor not in entry["created_dirs"]
+            and not os.path.lexists(os.path.join(ws.mirror, ancestor))
+        )
     entry["after"] = _hash(after)
     _save(directory, journal)
+
+    for ancestor in ancestors:
+        if ancestor in entry.get("created_dir_ids", {}):
+            continue
+        ancestor_path = os.path.join(ws.mirror, ancestor)
+        _contained(ancestor_path, ws.mirror)
+        try:
+            os.mkdir(ancestor_path)
+        except FileExistsError:
+            continue
+        if ancestor not in entry.setdefault("created_dirs", []):
+            entry["created_dirs"].append(ancestor)
+        try:
+            info = os.lstat(ancestor_path)
+        except FileNotFoundError:
+            continue
+        if _real_directory(info) and info.st_ino:
+            entry.setdefault("created_dir_ids", {})[ancestor] = [info.st_dev, info.st_ino]
+            _save(directory, journal)
 
 
 def mark_intended(path, after):
@@ -128,6 +162,15 @@ class _RestoreFail(Exception):
 
 
 _MARKER_STATES = ("in_progress", "failed", "completed")
+_FAILURE_STAGES = frozenset({
+    "invalid", "inspect", "unowned", "unowned-absence", "destination-collision",
+    "quarantine-path", "quarantine-inspect", "quarantine-changed", "cleanup",
+    "rename", "verify", "preservation-collision", "preservation-install",
+    "disappeared", "collision", "enumeration", "artifact",
+    "retained_terminal_unverified", "initialized", "verified", "malformed",
+    "unreadable", "state", "initialize", "transition", "unresolved", "failed",
+    "directory-cleanup",
+})
 _HEX = set("0123456789abcdef")
 
 
@@ -584,6 +627,46 @@ def _reconcile_retained(ws, project, directory, journal):
     return {"result": "RECOVERY_REQUIRED"}
 
 
+def _cleanup_created_dirs(ws, entries):
+    directories = {}
+    for entry in entries:
+        created = entry.get("created_dirs")
+        identities = entry.get("created_dir_ids")
+        if not isinstance(created, list) or not all(isinstance(rel, str) for rel in created):
+            continue
+        for rel in created:
+            identity = identities.get(rel) if isinstance(identities, dict) else None
+            recorded = directories.setdefault(rel, set())
+            if (isinstance(identity, list) and len(identity) == 2
+                    and all(type(value) is int for value in identity) and identity[1]):
+                recorded.add(tuple(identity))
+
+    cleaned = True
+    for rel in sorted(directories, key=lambda rel: (len(rel.split("/")), rel), reverse=True):
+        path = os.path.join(ws.mirror, rel)
+        try:
+            if os.path.relpath(path, ws.mirror) == ".":
+                cleaned = False
+                continue
+            if len(directories[rel]) != 1:
+                continue
+            _contained(path, ws.mirror)
+            info = os.lstat(path)
+            if ((info.st_dev, info.st_ino) not in directories[rel]
+                    or not _real_directory(info) or _reparse_link(path) or os.listdir(path)):
+                continue
+            try:
+                os.rmdir(path)
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    cleaned = False
+        except FileNotFoundError:
+            pass
+        except (OSError, PbzError, ValueError):
+            cleaned = False
+    return cleaned
+
+
 def restore(ws, project, directory, journal, _live=False):
     """Undo only owned versions. A newer version is preserved and requires recovery.
 
@@ -594,8 +677,19 @@ def restore(ws, project, directory, journal, _live=False):
     historical hashes. Every marker and terminal-state transition is a
     candidate-copy save with authoritative reload on failure.
     """
+    failures = []
+
+    def record_failure(index, stage, fallback="failed"):
+        if not isinstance(stage, str) or stage not in _FAILURE_STAGES:
+            stage = fallback
+        failures.append({"entry": index, "stage": stage})
+
+    def result(desired="RECOVERY_REQUIRED"):
+        return {"result": desired, **({"failures": failures} if failures else {})}
+
     if not isinstance(journal, dict) or not isinstance(journal.get("entries"), list):
-        return {"result": "RECOVERY_REQUIRED"}
+        record_failure(None, "malformed")
+        return result()
     # Disk is the authority on recovery and retry: a caller object can be
     # stale when an earlier save published before raising and its reload
     # failed, so persisted markers and terminal state must govern
@@ -607,12 +701,17 @@ def restore(ws, project, directory, journal, _live=False):
         disk = _load_journal(directory)
     except Exception:
         if not _live:
-            return {"result": "RECOVERY_REQUIRED"}
+            record_failure(None, "unreadable")
+            return result()
         disk = copy.deepcopy(journal)
     if disk.get("state") == "ROLLED_BACK":
-        return _reconcile_retained(ws, project, directory, journal)
+        retained = _reconcile_retained(ws, project, directory, journal)
+        if retained["result"] == "RECOVERY_REQUIRED":
+            record_failure(None, "retained_terminal_unverified")
+        return result(retained["result"])
     if disk.get("state") not in ("APPLYING", "RECOVERY_REQUIRED"):
-        return {"result": "RECOVERY_REQUIRED"}
+        record_failure(None, "state")
+        return result()
     authoritative = disk
     _sync_caller(journal, authoritative)
     entries = authoritative["entries"]
@@ -636,22 +735,24 @@ def restore(ws, project, directory, journal, _live=False):
             # Pre-publication failure: no discovery or mutation happened.
             # Unknown authoritative state: fail closed, no further saves.
             _sync_caller(journal, authoritative)
-            return {"result": "RECOVERY_REQUIRED"}
+            record_failure(None, "initialize")
+            return result()
         entries = authoritative["entries"]
     infos, blocked, inventory = _prepass(ws, project, entries)
-    failed = False
     stop = False
     for index in reversed(range(len(entries))):
         if stop:
             break
         entry = authoritative["entries"][index]
         if kinds[index] == "unresolved":
-            failed = True
+            marker = entry.get("recovery") if isinstance(entry, dict) else None
+            stage = marker.get("stage") if isinstance(marker, dict) else None
+            record_failure(index, stage, "unresolved")
             continue
         if kinds[index] == "completed":
             if index in blocked or not _completed_verifies(
                     ws, entry, infos[index]):
-                failed = True
+                record_failure(index, blocked.get(index), "verify")
             continue
         if index in blocked:
             success, stage = False, blocked[index]
@@ -661,42 +762,36 @@ def restore(ws, project, directory, journal, _live=False):
             def complete(candidate, index=index):
                 _set_marker(candidate["entries"][index], "completed", "verified")
             status, authoritative = _transition(directory, authoritative, complete)
-            if status == "retained":
-                # Completion did not publish; the in-progress marker stands.
-                failed = True
-            elif status == "unknown":
-                failed = True
-                stop = True
         else:
-            failed = True
+            record_failure(index, stage)
             def fail(candidate, index=index, stage=stage):
                 _set_marker(candidate["entries"][index], "failed", stage)
             status, authoritative = _transition(directory, authoritative, fail)
-            if status == "unknown":
-                stop = True
+        if status != "adopted":
+            record_failure(index, "transition")
+            stop = status == "unknown"
     if stop:
         _sync_caller(journal, authoritative)
-        return {"result": "RECOVERY_REQUIRED"}
-    if not failed:
-        # ROLLED_BACK only when no unresolved marker remains, no quarantine
-        # artifacts exist, and every entry independently verifies.
-        infos, blocked, _inventory = _prepass(
-            ws, project, authoritative["entries"])
-        if blocked or any(
-                _marker_state(entry) != "completed"
-                or not _completed_verifies(ws, entry, infos[index])
-                for index, entry in enumerate(authoritative["entries"])):
-            failed = True
-    desired = "RECOVERY_REQUIRED" if failed else "ROLLED_BACK"
+        return result()
+    if not failures:
+        # Reverify completed entries before publishing ROLLED_BACK.
+        entries = authoritative["entries"]
+        infos, blocked, _inventory = _prepass(ws, project, entries)
+        for index, entry in enumerate(entries):
+            if (index in blocked or _marker_state(entry) != "completed"
+                    or not _completed_verifies(ws, entry, infos[index])):
+                record_failure(index, blocked.get(index), "verify")
+    if not failures and not _cleanup_created_dirs(ws, authoritative["entries"]):
+        record_failure(None, "directory-cleanup")
+    desired = "RECOVERY_REQUIRED" if failures else "ROLLED_BACK"
     status, authoritative = _transition(
         directory, authoritative,
         lambda candidate: candidate.__setitem__("state", desired))
     _sync_caller(journal, authoritative)
     if status == "adopted":
-        return {"result": desired}
-    # Terminal save did not publish, or authoritative state is unknown:
-    # recovery is required and the journal directory is retained.
-    return {"result": "RECOVERY_REQUIRED"}
+        return result(desired)
+    record_failure(None, "transition")
+    return result()
 
 
 def transaction(root, fn, *, ws=None, project=None):

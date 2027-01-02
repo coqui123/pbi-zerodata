@@ -1,11 +1,15 @@
 """Probe mirror allowlist regressions: python tests/test_checks.py."""
 import ast
 import datetime as dt
+import errno
 import importlib
+import inspect
 import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -199,6 +203,113 @@ class SpendValidationTests(unittest.TestCase):
             self.assertIs(result, False)
             self.assertEqual(saves, [])
             self.assertEqual(self._bytes(), before)
+
+
+
+class LockAndBudgetTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = SimpleNamespace(private=tmp.name, root=tmp.name)
+
+    def _assert_bounded_contention(self, acquire, release, close):
+        outcomes = []
+
+        def worker():
+            start = time.monotonic()
+            try:
+                handle = acquire()
+            except Exception as exc:
+                outcome = exc
+            else:
+                close(handle)
+                outcome = None
+            outcomes.append((outcome, time.monotonic() - start))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        try:
+            thread.start()
+            thread.join(5)
+        finally:
+            release()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(outcomes), 1)
+        outcome, elapsed = outcomes[0]
+        self.assertIsInstance(outcome, PbzError)
+        self.assertEqual(outcome.code, "COMMIT_BUSY")
+        self.assertLess(elapsed, 5)
+
+    def test_lock_fd_bounded_acquisition(self):
+        self.assertIn("timeout", inspect.signature(checks._lock_fd).parameters)
+        path = os.path.join(self.ws.private, "guard")
+        with open(path, "w+b") as holder, open(path, "r+b") as contender:
+            holder.write(b"0")
+            holder.flush()
+            fd1, fd2 = holder.fileno(), contender.fileno()
+            checks._lock_fd(fd1)
+            self._assert_bounded_contention(
+                lambda: checks._lock_fd(fd2, timeout=0.2),
+                lambda: checks._unlock_fd(fd1),
+                lambda _: checks._unlock_fd(fd2),
+            )
+
+    def test_lock_fd_noncontention_error_propagates_once(self):
+        self.assertIn("timeout", inspect.signature(checks._lock_fd).parameters)
+        locking = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        attempts = 0
+
+        def fail(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError(errno.EINVAL, "synthetic locking fault")
+            raise AssertionError("non-contention error retried")
+
+        path = os.path.join(self.ws.private, "guard")
+        with open(path, "w+b") as handle, patch(locking, side_effect=fail):
+            with self.assertRaises(OSError) as caught:
+                checks._lock_fd(handle.fileno(), timeout=5)
+        self.assertEqual(caught.exception.errno, errno.EINVAL)
+        self.assertEqual(attempts, 1)
+
+    def test_snapshot_shared_lock_bounded(self):
+        self.assertIn("timeout", inspect.signature(checks._snapshot_open_lock).parameters)
+        path = os.path.join(self.ws.private, "guard")
+        with open(path, "wb") as handle:
+            handle.write(b"0")
+        exclusive = checks._snapshot_open_lock(path, False, mode="try_exclusive")
+        self.assertIsNotNone(exclusive)
+        self._assert_bounded_contention(
+            lambda: checks._snapshot_open_lock(path, True, mode="shared", timeout=0.2),
+            lambda: checks._snapshot_close_handle(exclusive),
+            checks._snapshot_close_handle,
+        )
+
+    def test_reset_budget_restores_spend(self):
+        with patch.object(checks.policy_mod, "load", return_value={"budgets": {}}):
+            self.assertIs(checks.spend(self.ws, "checks", 300), True)
+            self.assertIs(checks.spend(self.ws, "checks", 300), False)
+            self.assertEqual(checks.budget_status(self.ws, "checks")["remaining"], 0)
+            self.assertEqual(checks.reset_budget(self.ws, "checks"),
+                             {"used_today": 0, "limit": 300, "remaining": 300})
+            self.assertIs(checks.spend(self.ws, "checks", 300), True)
+            self.assertEqual(checks.budget_status(self.ws, "probes")["used_today"], 0)
+
+    def test_reset_budget_unknown_kind_and_malformed_state(self):
+        with self.assertRaises(PbzError) as caught:
+            checks.reset_budget(self.ws, "nope")
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+
+        path = os.path.join(self.ws.private, "state.json")
+        malformed = b"{broken\n"
+        with open(path, "wb") as handle:
+            handle.write(malformed)
+        with self.assertRaises(PbzError) as caught:
+            checks.reset_budget(self.ws, "checks")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), malformed)
 
 
 class ExactInt64EqualTests(unittest.TestCase):

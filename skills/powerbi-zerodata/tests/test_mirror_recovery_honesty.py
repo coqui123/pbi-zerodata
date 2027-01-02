@@ -546,7 +546,9 @@ class RecoveryHonestyTests(unittest.TestCase):
             with open(quarantines[0], "rb") as handle:
                 self.assertEqual(handle.read(), after)
         else:
-            self.assertEqual(remaining, [])
+            self.assertEqual(remaining, quarantines)
+            with open(quarantines[0], "rb") as handle:
+                self.assertEqual(handle.read(), after)
 
     def test_editor_before_restore_rename_replace_requires_recovery(self):
         self._restore_with_editor_at_rename(b"before bytes", after_rename=False)
@@ -580,10 +582,10 @@ class RecoveryHonestyTests(unittest.TestCase):
                     handle.write(first_editor)
             return real_rename(source, destination, *args, **kwargs)
 
-        def install_with_second_save(path, content):
+        def install_with_second_save(path, content, *args):
             with open(target, "wb") as handle:
                 handle.write(second_editor)
-            return real_install(path, content)
+            return real_install(path, content, *args)
 
         with patch.object(os, "rename", rename), patch.object(
                 mirror, "_install_before_image", side_effect=install_with_second_save) as attempted:
@@ -593,7 +595,8 @@ class RecoveryHonestyTests(unittest.TestCase):
             self.assertEqual(json.load(handle)["state"], "RECOVERY_REQUIRED")
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), second_editor)
-        attempted.assert_called_once_with(target, first_editor)
+        self.assertEqual(attempted.call_count, 1)
+        self.assertEqual(attempted.call_args.args[:2], (target, first_editor))
         remaining = [os.path.join(os.path.dirname(target), name)
                      for name in os.listdir(os.path.dirname(target))
                      if name.startswith(os.path.basename(target) + ".pbz-restore-")]
@@ -616,16 +619,17 @@ class RecoveryHonestyTests(unittest.TestCase):
                     handle.write(first_editor)
             return real_rename(source, destination, *args, **kwargs)
 
-        def install_with_second_save(path, content):
+        def install_with_second_save(path, content, *args):
             with open(target, "wb") as handle:
                 handle.write(second_editor)
-            return real_install(path, content)
+            return real_install(path, content, *args)
 
         with patch.object(mirror.desktop, "find_instance", return_value=None):
             with patch.object(os, "rename", rename_with_first_save), patch.object(
                     mirror, "_install_before_image", side_effect=install_with_second_save) as install:
                 first = mirror.recover(self.ws, self.project)
-            install.assert_called_once_with(target, first_editor)
+            self.assertEqual(install.call_count, 1)
+            self.assertEqual(install.call_args.args[:2], (target, first_editor))
             expected_conflict = [{"id": transaction_id, "result": "RECOVERY_CONFLICT",
                                   "conflicts": [rel]}]
             self.assertEqual(first["result"], "RECOVERY_REQUIRED")
@@ -668,13 +672,13 @@ class RecoveryHonestyTests(unittest.TestCase):
             return real_rename(source, destination, *args, **kwargs)
 
         with open(target, "r+b") as editor_handle:
-            def install_with_open_editor_save(path, content):
+            def install_with_open_editor_save(path, content, *args):
                 editor_handle.seek(0)
                 editor_handle.write(newest_editor)
                 editor_handle.truncate()
                 editor_handle.flush()
                 editor_handle.close()
-                return real_install(path, content)
+                return real_install(path, content, *args)
 
             with patch.object(os, "rename", rename), patch.object(
                     mirror, "_install_before_image",
@@ -685,7 +689,8 @@ class RecoveryHonestyTests(unittest.TestCase):
             self.assertEqual(json.load(handle)["state"], "RECOVERY_REQUIRED")
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), first_editor)
-        attempted.assert_called_once_with(target, first_editor)
+        self.assertEqual(attempted.call_count, 1)
+        self.assertEqual(attempted.call_args.args[:2], (target, first_editor))
         remaining = [os.path.join(os.path.dirname(target), name)
                      for name in os.listdir(os.path.dirname(target))
                      if name.startswith(os.path.basename(target) + ".pbz-restore-")]
@@ -707,16 +712,17 @@ class RecoveryHonestyTests(unittest.TestCase):
                     [("workspace", rel, None)])
                 os.remove(target)
 
-                def install_with_editor(path, content):
+                def install_with_editor(path, content, *args):
                     if racing:
                         with open(path, "wb") as handle:
                             handle.write(editor)
-                    return install(path, content)
+                    return install(path, content, *args)
 
                 with patch.object(mirror, "_install_before_image",
                                   side_effect=install_with_editor) as attempted:
                     out = mirror._restore_transaction(self.ws, self.project, directory, journal)
-                attempted.assert_called_once_with(target, before)
+                self.assertEqual(attempted.call_count, 1)
+                self.assertEqual(attempted.call_args.args[:2], (target, before))
                 self.assertEqual(out, {"result": "RECOVERY_CONFLICT", "conflicts": [rel]}
                                  if racing else {"result": "ROLLED_BACK"})
                 with open(os.path.join(directory, "journal.json")) as handle:

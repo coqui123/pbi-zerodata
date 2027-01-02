@@ -49,6 +49,13 @@ APPROVED_WINDOWS = {
              'POSIX flock and unlink of open file'),
         ]
     ],
+    'improvement_core': [
+        'PBZ_SKIP ' + json.dumps({'test': test, 'reason': reason})
+        for test, reason in [
+            ('__main__.TransactionTests.test_recovery_install_replacement_before_fstat_is_unowned',
+             'Windows exclusive descriptors prevent pathname replacement'),
+        ]
+    ],
     'mirror_recovery_honesty': [
         'PBZ_SKIP ' + json.dumps({'test': test, 'reason': reason})
         for test, reason in [

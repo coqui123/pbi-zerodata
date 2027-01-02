@@ -4259,12 +4259,16 @@ result.write_bytes(bytes.fromhex(release.read_text()))
         progress = Queue()
         real_flock = fcntl.flock
 
+        contended = []
+
         def observe(fd, operation):
             if lock.exists() and os.path.samestat(os.fstat(fd), lock.stat()) and operation & fcntl.LOCK_EX:
                 try:
                     return real_flock(fd, operation | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    progress.put("contended")
+                    if not contended:
+                        contended.append(True)
+                        progress.put("contended")
             return real_flock(fd, operation)
 
         def compare():

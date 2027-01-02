@@ -915,6 +915,13 @@ def _journal_ok(journal) -> bool:
                 return False
         if "backup" in entry and not isinstance(entry["backup"], str):
             return False
+        install_temps = entry.get("install_temps", [])
+        prefix = path.replace("\\", "/").rsplit("/", 1)[-1] + ".pbz-restore-"
+        if not isinstance(install_temps, list) or any(
+                not isinstance(item, dict) or not _restore_artifact_name(item.get("name"), prefix)
+                or type(item.get("dev")) is not int or type(item.get("ino")) is not int
+                for item in install_temps):
+            return False
         if mirror_edit:
             if "data" not in entry:
                 return False
@@ -1037,15 +1044,86 @@ def _begin_transaction(ws, project, stamp, targets, authorized_before: dict | No
     return directory, journal
 
 
-def _install_before_image(target, content):
+def _install_temp_matches(path, identity):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return (stat.S_ISREG(info.st_mode)
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and info.st_ino != 0
+            and (info.st_dev, info.st_ino) == identity)
+
+
+def _install_before_image(target, content, directory, journal, entry):
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
+    for _ in range(8):
+        temp = target + ".pbz-restore-" + uuid.uuid4().hex
+        try:
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError("restore temp candidates already exist")
+
+    identity = None
+    try:
+        try:
+            info = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+            entry.setdefault("install_temps", []).append(
+                {"name": os.path.basename(temp), "dev": info.st_dev, "ino": info.st_ino})
+            _journal_save(directory, journal)
+            if not _install_temp_matches(temp, identity):
+                return False
+            with os.fdopen(fd, "wb", closefd=False) as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            os.close(fd)
+        if not _install_temp_matches(temp, identity):
+            return False
+        os.link(temp, target)
+    except (OSError, PbzError):
+        if identity is not None and _install_temp_matches(temp, identity):
+            os.unlink(temp)
+        raise
+
+    # A replacement can be linked in the race after the last check.
+    if not _install_temp_matches(target, identity):
+        return False
+    if not _install_temp_matches(temp, identity):
+        return False
+    os.unlink(temp)
+    return True
+
+
+def _restore_artifact_name(name, prefix):
+    return (isinstance(name, str) and name.startswith(prefix) and len(name) == len(prefix) + 32
+            and all(char in "0123456789abcdef" for char in name[len(prefix):]))
+
+
+def _restore_quarantine(quarantine, target) -> bool:
+    try:
+        os.link(quarantine, target)
+    except FileExistsError:
+        return False
+    try:
+        target_info = os.lstat(target)
+        quarantine_info = os.lstat(quarantine)
+        if (not target_info.st_ino or not quarantine_info.st_ino
+                or not stat.S_ISREG(target_info.st_mode) or not stat.S_ISREG(quarantine_info.st_mode)
+                or _reparse_link(target) or _reparse_link(quarantine)
+                or not os.path.samestat(target_info, quarantine_info)):
+            return False
+    except OSError:
+        return False
+    os.unlink(quarantine)
+    return True
 
 
 def _restore_transaction(ws, project, directory, journal, *, preserve_external=False, applied=None):
@@ -1083,62 +1161,145 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                 _journal_save(directory, journal)
                 return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
             continue
-        if current == entry["before"]:
-            continue
-        trust = ws.root if entry.get("scope") == "workspace" else ws.private
-        _must_stay(target, trust)
-        quarantine = target + ".pbz-restore-" + uuid.uuid4().hex
-        restored = False
-        try:
-            os.rename(target, quarantine)
-        except FileNotFoundError:
-            if current is not None:
-                conflicts.append(entry["path"])
-                if not preserve_external:
-                    journal["state"] = "RECOVERY_REQUIRED"
-                    _journal_save(directory, journal)
-                    return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
-                continue
-            if entry["before"] is None:
-                restored = not os.path.lexists(target)
-            else:
-                with open(os.path.join(directory, "before", entry["backup"]), "rb") as f:
-                    content = f.read()
-                try:
-                    _install_before_image(target, content)
-                except FileExistsError:
-                    pass
-                else:
-                    restored = file_sha(target) == entry["before"]
-        else:
-            if file_sha(quarantine) != current:
-                # Preserve a save captured between the ownership read and rename.
-                # Keep the inode named: an editor may still write through an open handle.
-                try:
-                    with open(quarantine, "rb") as f:
-                        captured_bytes = f.read()
-                    _install_before_image(target, captured_bytes)
-                except OSError:
-                    # Keep the captured save if a newer target appears or return fails.
-                    pass
-            elif entry["before"] is None:
-                os.remove(quarantine)
-                restored = not os.path.lexists(target)
-            else:
-                with open(os.path.join(directory, "before", entry["backup"]), "rb") as f:
-                    content = f.read()
-                try:
-                    _install_before_image(target, content)
-                except FileExistsError:
-                    pass
-                else:
-                    os.remove(quarantine)
-                    restored = file_sha(target) == entry["before"]
-        if not restored:
-            conflicts.append(entry["path"])
-            journal["state"] = "RECOVERY_REQUIRED"
+        if current != entry["before"]:
+            trust = ws.root if entry.get("scope") == "workspace" else ws.private
+            _must_stay(target, trust)
+            quarantine = target + ".pbz-restore-" + uuid.uuid4().hex
+            recorded = entry.get("quarantines")
+            if not isinstance(recorded, list):
+                recorded = entry["quarantines"] = []
+            recorded.append(os.path.basename(quarantine))
             _journal_save(directory, journal)
-            return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
+            restored = False
+            try:
+                os.rename(target, quarantine)
+            except FileNotFoundError:
+                if current is not None:
+                    conflicts.append(entry["path"])
+                    if not preserve_external:
+                        journal["state"] = "RECOVERY_REQUIRED"
+                        _journal_save(directory, journal)
+                        return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
+                    continue
+                if entry["before"] is None:
+                    restored = not os.path.lexists(target)
+                else:
+                    with open(os.path.join(directory, "before", entry["backup"]), "rb") as f:
+                        content = f.read()
+                    try:
+                        installed = _install_before_image(target, content, directory, journal, entry)
+                    except FileExistsError:
+                        pass
+                    else:
+                        restored = installed and file_sha(target) == entry["before"]
+            else:
+                if file_sha(quarantine) != current:
+                    # Preserve a save captured between the ownership read and rename.
+                    # Keep the inode named: an editor may still write through an open handle.
+                    try:
+                        with open(quarantine, "rb") as f:
+                            captured_bytes = f.read()
+                        _install_before_image(target, captured_bytes, directory, journal, entry)
+                    except OSError:
+                        try:
+                            _restore_quarantine(quarantine, target)
+                        except OSError:
+                            pass
+                elif entry["before"] is None:
+                    if not os.path.lexists(target) and file_sha(quarantine) == current:
+                        os.remove(quarantine)
+                        restored = not os.path.lexists(target)
+                else:
+                    with open(os.path.join(directory, "before", entry["backup"]), "rb") as f:
+                        content = f.read()
+                    try:
+                        installed = _install_before_image(target, content, directory, journal, entry)
+                    except FileExistsError:
+                        # An editor recreated the target after the rename; the
+                        # conflict path below retains the quarantine.
+                        pass
+                    except OSError:
+                        try:
+                            _restore_quarantine(quarantine, target)
+                        except OSError:
+                            pass
+                        raise
+                    else:
+                        if installed and file_sha(target) == entry["before"] \
+                                and file_sha(quarantine) == current:
+                            os.remove(quarantine)
+                            restored = file_sha(target) == entry["before"]
+            if not restored:
+                conflicts.append(entry["path"])
+                journal["state"] = "RECOVERY_REQUIRED"
+                _journal_save(directory, journal)
+                return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
+        owned_names = set()
+        recorded = entry.get("quarantines")
+        parent, basename = os.path.split(target)
+        prefix = basename + ".pbz-restore-"
+        if isinstance(recorded, list):
+            for name in recorded:
+                if _restore_artifact_name(name, prefix):
+                    owned_names.add(name)
+        install_temps = {}
+        for item in entry.get("install_temps", []):
+            install_temps.setdefault(item["name"], set()).add((item["dev"], item["ino"]))
+        artifacts = []
+        scan_failed = False
+        normalized_prefix = os.path.normcase(prefix)
+        try:
+            with os.scandir(parent) as iterator:
+                artifacts = [item.name for item in iterator
+                             if os.path.normcase(item.name).startswith(normalized_prefix)]
+        except OSError:
+            artifacts = []
+            scan_failed = True
+        unowned = scan_failed
+
+        def target_restored():
+            if entry["before"] is None:
+                return not os.path.lexists(target)
+            return file_sha(target) == entry["before"]
+
+        for name in artifacts:
+            artifact = os.path.join(parent, name)
+            try:
+                info = os.lstat(artifact)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or _reparse_link(artifact):
+                unowned = True
+                continue
+            if name in install_temps:
+                if any(_install_temp_matches(artifact, identity) for identity in install_temps[name]):
+                    if not target_restored():
+                        unowned = True
+                        continue
+                    os.unlink(artifact)
+                    if not target_restored():
+                        unowned = True
+                else:
+                    unowned = True
+                continue
+            digest = file_sha(artifact)
+            if digest is None:
+                continue
+            if name in owned_names and digest in (entry["before"], entry["after"]):
+                if not target_restored():
+                    unowned = True
+                    continue
+                os.unlink(artifact)
+                if not target_restored():
+                    unowned = True
+            else:
+                unowned = True
+        if unowned:
+            conflicts.append(entry["path"])
+            if scan_failed or not preserve_external:
+                journal["state"] = "RECOVERY_REQUIRED"
+                _journal_save(directory, journal)
+                return {"result": "RECOVERY_CONFLICT", "conflicts": conflicts}
     journal["state"] = "ROLLED_BACK"
     _journal_save(directory, journal)
     return {"result": "ROLLED_BACK", **({"conflicts": conflicts} if conflicts else {})}

@@ -894,6 +894,60 @@ class MirrorTransactionTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(created))
 
 
+    def _transaction_fixture(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pbztxn-")
+        self.addCleanup(tmp.cleanup)
+        ws = common.Workspace(tmp.name)
+        ws.private = os.path.join(tmp.name, "private")
+        project = common.Project(ws, "Txn")
+        root = project.mirror_model
+        os.makedirs(root)
+        return ws, project, root
+
+    def test_commit_happy_path_keeps_bytes(self):
+        ws, project, root = self._transaction_fixture()
+        path = os.path.join(root, "kept.txt")
+
+        def fn():
+            common.commit_bytes([("write_bytes", path, b"changed\n")], root=root)
+            return 7
+
+        self.assertEqual(mirror_txn.transaction(root, fn, ws=ws, project=project), 7)
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), b"changed\n")
+        self.assertFalse(mirror.pending_recovery(ws, project))
+
+    def test_deleted_file_restored_on_rollback(self):
+        ws, project, root = self._transaction_fixture()
+        path = os.path.join(root, "deleted.txt")
+        prior = b"prior\x00\r\n"
+        with open(path, "wb") as handle:
+            handle.write(prior)
+
+        def fn():
+            common.commit_bytes([("delete", path)], root=root)
+            raise RuntimeError("edit failed")
+
+        with self.assertRaisesRegex(RuntimeError, "edit failed"):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), prior)
+
+    def test_created_subdirectory_removed_on_rollback(self):
+        ws, project, root = self._transaction_fixture()
+        subdir = os.path.join(root, "newdir")
+        path = os.path.join(subdir, "file.txt")
+
+        def fn():
+            common.commit_bytes([("write_bytes", path, b"new")], root=root)
+            raise RuntimeError("edit failed")
+
+        with self.assertRaisesRegex(RuntimeError, "edit failed"):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertFalse(os.path.lexists(path))
+        self.assertFalse(os.path.lexists(subdir))
+
+
 class PaVisualsTypeTests(unittest.TestCase):
     def _mirror_project(self, cases):
         tmp = tempfile.TemporaryDirectory()

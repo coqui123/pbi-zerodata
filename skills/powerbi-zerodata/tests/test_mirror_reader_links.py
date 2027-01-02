@@ -1143,7 +1143,7 @@ READER_EXEMPTIONS = {
     ("mirror.py", "_copy_atomic", "open", "source"): (1, "staged resource copy from private stage tree"),
     ("mirror.py", "_begin_transaction", "open", "target"):
         (1, "before-image backup read after containment check on workspace or private target"),
-    ("mirror.py", "_install_before_image", "os.open", "target"): (1, "exclusive write-only before-image install"),
+    ("mirror.py", "_install_before_image", "os.open", "temp"): (1, "exclusive write-only before-image install temp"),
     ("mirror.py", "_restore_transaction", "open", 'os.path.join(directory, "before", entry["backup"])'):
         (2, "private transaction before-image, sha validated before restore"),
     ("mirror.py", "_restore_transaction", "open", "quarantine"):
@@ -1667,7 +1667,8 @@ class MirrorReaderLinks(unittest.TestCase):
                 sha_callers[name] = dict(callers)
         expected_sha = {
             "mirror.py": {"_begin_transaction": 1, "_pull_body": 2, "_push": 6,
-                          "_restore_transaction": 6, "_staged_inventory": 1},
+                          "_restore_transaction": 10, "_restore_transaction.target_restored": 1,
+                          "_staged_inventory": 1},
             "evidence.py": {"_refresh_state": 1},
             "cli.py": {"cmd_status": 1},
             "unused.py": {"restore": 1},

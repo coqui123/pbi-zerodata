@@ -382,6 +382,525 @@ class TransactionTests(unittest.TestCase):
     def assert_state_equal(self, before, after):
         self.assertEqual(before, after)
 
+    def _apply_recovery_targets(self, stamp='synthetic-recovery'):
+        rel = self.paths[0]
+        project_file = self.root / rel
+        base_file = Path(mirror.base_dir(self.ws, self.project)) / rel
+        private_rel = os.path.relpath(base_file, self.ws.private).replace('\\', '/')
+        new = b'{"new":true}'
+        after = common.sha(new)
+        directory, _ = mirror._begin_transaction(
+            self.ws, self.project, stamp,
+            [('workspace', rel, after), ('private', private_rel, after)])
+        project_file.write_bytes(new)
+        base_file.write_bytes(new)
+        return Path(directory), project_file, base_file, new
+
+    def test_recovery_interrupted_by_install_failure_retries(self):
+        before = self.state_snapshot()
+        directory, project_file, base_file, new = self._apply_recovery_targets()
+        real_install = mirror._install_before_image
+        injected = False
+
+        def fail_once(target, content, *journal_args):
+            nonlocal injected
+            if not injected:
+                injected = True
+                raise OSError('synthetic install fault')
+            return real_install(target, content, *journal_args)
+
+        with patch.object(mirror, '_install_before_image', side_effect=fail_once):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertTrue(injected)
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertEqual(project_file.read_bytes(), new)
+        self.assertEqual(base_file.read_bytes(), new)
+        self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
+
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'NOTHING_TO_RECOVER')
+
+    def _assert_install_conflict(self, result, directory):
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        journal = json.loads((directory / 'journal.json').read_text(encoding='utf-8'))
+        self.assertEqual(journal['state'], 'RECOVERY_REQUIRED')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+        return journal['entries'][-1]['install_temps']
+
+    def test_recovery_partial_install_write_retries(self):
+        before = self.state_snapshot()
+        directory, project_file, base_file, new = self._apply_recovery_targets()
+        real_fsync = os.fsync
+
+        def fail_after_partial_write(fd):
+            if os.fstat(fd).st_size == len(b'{"old":true}'):
+                os.ftruncate(fd, 3)
+                raise OSError('synthetic partial install')
+            return real_fsync(fd)
+
+        with patch.object(mirror.os, 'fsync', side_effect=fail_after_partial_write):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        journal = json.loads((directory / 'journal.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(journal['entries'][-1]['install_temps']), 1)
+        self.assertEqual(project_file.read_bytes(), new)
+        self.assertEqual(base_file.read_bytes(), new)
+        self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
+
+    def test_recovery_install_candidate_collision_preserves_external_file(self):
+        directory, _, target, _ = self._apply_recovery_targets()
+        external = target.with_name(target.name + '.pbz-restore-' + 'a' * 32)
+        before = b'{"old":true}'
+        external.write_bytes(before)
+        original = external.stat()
+        choices = [SimpleNamespace(hex=char * 32) for char in 'bac']
+        real_uuid4 = mirror.uuid.uuid4
+
+        def next_uuid():
+            # Journal saves may generate their own temporary names.
+            return choices.pop(0) if choices else real_uuid4()
+
+        with patch.object(mirror.uuid, 'uuid4', side_effect=next_uuid):
+            result = mirror.recover(self.ws, self.project)
+        records = self._assert_install_conflict(result, directory)
+        self.assertEqual([item['name'] for item in records],
+                         [target.name + '.pbz-restore-' + 'c' * 32])
+        self.assertTrue(os.path.samestat(external.stat(), original))
+        self.assertEqual(external.read_bytes(), before)
+        self.assertEqual(target.read_bytes(), before)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows exclusive descriptors prevent pathname replacement')
+    def test_recovery_install_replacement_before_fstat_is_unowned(self):
+        directory, _, target, new = self._apply_recovery_targets()
+        real_fstat = os.fstat
+        external = b'{"old":true}'
+        replacements = []
+
+        def replace_before_fstat(fd):
+            if not replacements:
+                for temp in target.parent.glob(target.name + '.pbz-restore-*'):
+                    if temp.stat().st_size == 0:
+                        temp.unlink()
+                        temp.write_bytes(external)
+                        replacements.append(temp)
+                        break
+            return real_fstat(fd)
+
+        with patch.object(mirror.os, 'fstat', side_effect=replace_before_fstat):
+            result = mirror.recover(self.ws, self.project)
+        records = self._assert_install_conflict(result, directory)
+        temp, = replacements
+        record, = records
+        self.assertEqual(record['name'], temp.name)
+        self.assertNotEqual((record['dev'], record['ino']), (temp.stat().st_dev, temp.stat().st_ino))
+        self.assertEqual(temp.read_bytes(), external)
+        self.assertFalse(target.exists())
+        target.write_bytes(new)
+        self._assert_install_conflict(mirror.recover(self.ws, self.project), directory)
+        self.assertEqual(temp.read_bytes(), external)
+
+    def test_recovery_install_link_race_preserves_both_names(self):
+        for replace_target_again in (False, True):
+            with self.subTest(replace_target_again=replace_target_again):
+                directory, _, target, new = self._apply_recovery_targets(
+                    stamp=f'synthetic-link-race-{replace_target_again}')
+                external = b'{"old":true}'
+                second_external = b'{"second":true}'
+                real_link, real_lstat = os.link, os.lstat
+                replacements = []
+                replaced_target = False
+
+                def link_replacement(source, destination):
+                    temp = Path(source)
+                    replacement = temp.with_name('external-replacement.json')
+                    replacement.write_bytes(external)
+                    replacement.replace(temp)
+                    real_link(source, destination)
+                    replacements.append(temp)
+
+                def replace_after_mismatch(path, *args, **kwargs):
+                    nonlocal replaced_target
+                    info = real_lstat(path, *args, **kwargs)
+                    if replace_target_again and not replaced_target and replacements and path == str(target):
+                        target.unlink()
+                        target.write_bytes(second_external)
+                        replaced_target = True
+                    return info
+
+                with patch.object(mirror.os, 'link', side_effect=link_replacement), \
+                        patch.object(mirror.os, 'lstat', side_effect=replace_after_mismatch):
+                    result = mirror.recover(self.ws, self.project)
+                self._assert_install_conflict(result, directory)
+                temp, = replacements
+                self.assertEqual(temp.read_bytes(), external)
+                self.assertEqual(target.read_bytes(), second_external if replace_target_again else external)
+                if not replace_target_again:
+                    self.assertTrue(os.path.samefile(temp, target))
+                temp.unlink()
+                target.write_bytes(new)
+                self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+
+    def test_recovery_install_failure_cleanup_preserves_replacement(self):
+        directory, _, target, new = self._apply_recovery_targets()
+        external = b'{"external":true}'
+        replacements = []
+        real_link = os.link
+
+        def fail_link(source, destination):
+            if destination == str(target) and not replacements:
+                temp = Path(source)
+                replacement = temp.with_name('external-replacement.json')
+                replacement.write_bytes(external)
+                replacement.replace(temp)
+                replacements.append(temp)
+                raise OSError('synthetic link failure')
+            return real_link(source, destination)
+
+        with patch.object(mirror.os, 'link', side_effect=fail_link):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertTrue((directory / 'journal.json').is_file())
+        temp, = replacements
+        self.assertEqual(temp.read_bytes(), external)
+        self.assertEqual(target.read_bytes(), new)
+        self._assert_install_conflict(mirror.recover(self.ws, self.project), directory)
+        self.assertEqual(temp.read_bytes(), external)
+
+    def test_recovery_install_preserves_external_target_before_link(self):
+        directory, _, target, _ = self._apply_recovery_targets()
+        external = b'{"external":true}'
+        real_link = os.link
+
+        def create_target(source, destination):
+            self.assertEqual(destination, str(target))
+            target.write_bytes(external)
+            return real_link(source, destination)
+
+        with patch.object(mirror.os, 'link', side_effect=create_target):
+            result = mirror.recover(self.ws, self.project)
+        record, = self._assert_install_conflict(result, directory)
+        self.assertEqual(target.read_bytes(), external)
+        self.assertFalse(target.with_name(record['name']).exists())
+
+    def test_recovery_removes_recorded_install_temp_with_partial_bytes(self):
+        before = self.state_snapshot()
+        directory, _, target, _ = self._apply_recovery_targets()
+        temp = target.with_name(target.name + '.pbz-restore-' + 'a' * 32)
+        temp.write_bytes(b'partial')
+        info = temp.stat()
+        journal = json.loads((directory / 'journal.json').read_text(encoding='utf-8'))
+        journal['entries'][-1]['install_temps'] = [
+            {'name': temp.name, 'dev': info.st_dev, 'ino': info.st_ino}]
+        mirror._journal_save(str(directory), journal)
+
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
+
+    def test_recovery_rejects_malformed_install_temp_metadata(self):
+        directory, _, target, new = self._apply_recovery_targets()
+        journal_path = directory / 'journal.json'
+        journal = json.loads(journal_path.read_text(encoding='utf-8'))
+        name = target.name + '.pbz-restore-' + 'a' * 32
+        valid = {'name': name, 'dev': 1, 'ino': 2}
+        for malformed in ({}, [None], [{**valid, 'name': '../' + name}],
+                          [{**valid, 'dev': True}], [{**valid, 'ino': '2'}]):
+            with self.subTest(malformed=malformed):
+                journal['entries'][-1]['install_temps'] = malformed
+                mirror._journal_save(str(directory), journal)
+                result = mirror.recover(self.ws, self.project)
+                self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+                self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_REQUIRED')
+                self.assertEqual(target.read_bytes(), new)
+
+    def test_recovery_external_conflict_preserved_then_resolved(self):
+        before = self.state_snapshot()
+        _, project_file, base_file, new = self._apply_recovery_targets()
+        external = b'{"external":true}'
+        project_file.write_bytes(external)
+
+        result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(project_file.read_bytes(), external)
+        self.assertEqual(base_file.read_bytes(), new)
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        project_file.write_bytes(new)
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+
+    def test_recovery_install_race_preserves_external_and_quarantine(self):
+        before = self.state_snapshot()
+        _, _, _, new = self._apply_recovery_targets()
+        external = b'{"external":true}'
+        raced_targets = []
+
+        def race(target, content, *journal_args):
+            path = Path(target)
+            raced_targets.append(path)
+            path.write_bytes(external)
+            raise OSError('synthetic install race')
+
+        with patch.object(mirror, '_install_before_image', side_effect=race):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(len(raced_targets), 1)
+        target = raced_targets[0]
+        self.assertEqual(target.read_bytes(), external)
+        self.assertTrue(list(target.parent.glob(target.name + '.pbz-restore-*')))
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        target.write_bytes(new)
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(list(self.root.rglob('*.pbz-restore-*')), [])
+        self.assertEqual(self.state_snapshot(), before)
+
+    def test_recovery_install_preserves_quarantine_modified_during_install(self):
+        directory, _, _, _ = self._apply_recovery_targets()
+        real_install = mirror._install_before_image
+        external = b'{"external":true}'
+        quarantines = []
+
+        def race(target, content, *journal_args):
+            path = Path(target)
+            quarantine, = path.parent.glob(path.name + '.pbz-restore-*')
+            quarantine.write_bytes(external)
+            quarantines.append(quarantine)
+            return real_install(target, content, *journal_args)
+
+        with patch.object(mirror, '_install_before_image', side_effect=race):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(len(quarantines), 1)
+        self.assertEqual(quarantines[0].read_bytes(), external)
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def test_recovery_install_target_modified_after_link_retains_quarantine(self):
+        directory, _, _, new = self._apply_recovery_targets()
+        real_install = mirror._install_before_image
+        external = b'{"external":true}'
+        raced = []
+
+        def race(target, content, *journal_args):
+            installed = real_install(target, content, *journal_args)
+            path = Path(target)
+            quarantine, = path.parent.glob(path.name + '.pbz-restore-*')
+            path.write_bytes(external)
+            raced.append((path, quarantine))
+            return installed
+
+        with patch.object(mirror, '_install_before_image', side_effect=race):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(len(raced), 1)
+        target, quarantine = raced[0]
+        self.assertEqual(target.read_bytes(), external)
+        self.assertEqual(quarantine.read_bytes(), new)
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def _stage_restored_with_quarantine(self):
+        directory, project_file, _, new = self._apply_recovery_targets()
+        real_remove = os.remove
+        blocked = []
+
+        def block_quarantine_remove(path, *args, **kwargs):
+            if '.pbz-restore-' in str(path) and not blocked:
+                blocked.append(Path(path))
+                raise OSError('synthetic quarantine removal fault')
+            return real_remove(path, *args, **kwargs)
+
+        with patch.object(mirror.os, 'remove', side_effect=block_quarantine_remove):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(len(blocked), 1)
+        quarantine = blocked[0]
+        target = quarantine.with_name(quarantine.name.split('.pbz-restore-')[0])
+        return directory, target, quarantine, new
+
+    def test_recovery_cleanup_target_modified_before_quarantine_removal(self):
+        directory, target, quarantine, new = self._stage_restored_with_quarantine()
+        external = b'{"external":true}'
+        real_scandir = os.scandir
+
+        def modify_during_scan(path):
+            if os.path.normpath(str(path)) == os.path.normpath(str(target.parent)):
+                target.write_bytes(external)
+            return real_scandir(path)
+
+        with patch.object(mirror.os, 'scandir', side_effect=modify_during_scan):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(target.read_bytes(), external)
+        self.assertEqual(quarantine.read_bytes(), new)
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def test_recovery_cleanup_target_modified_after_quarantine_removal(self):
+        directory, target, quarantine, new = self._stage_restored_with_quarantine()
+        external = b'{"external":true}'
+        real_unlink = os.unlink
+
+        def modify_after_unlink(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            if Path(path) == quarantine:
+                target.write_bytes(external)
+            return result
+
+        with patch.object(mirror.os, 'unlink', side_effect=modify_after_unlink):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(target.read_bytes(), external)
+        self.assertFalse(quarantine.exists())
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def test_recovery_preserves_unrecorded_matching_artifact(self):
+        before = self.state_snapshot()
+        _, project_file, _, _ = self._apply_recovery_targets()
+        artifact = project_file.with_name(
+            project_file.name + '.pbz-restore-' + 'a' * 32)
+        artifact.write_bytes(b'{"old":true}')
+
+        result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(artifact.read_bytes(), b'{"old":true}')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        artifact.unlink()
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+
+    def _assert_recovery_preserves_artifact_on_scan_error(self, error, *, during_open=False):
+        before = self.state_snapshot()
+        directory, target, _, _ = self._apply_recovery_targets()
+        artifact = target.with_name(target.name + '.pbz-restore-' + 'a' * 32)
+        artifact.write_bytes(b'{"old":true}')
+        journal = directory / 'journal.json'
+        real_scandir = os.scandir
+
+        @contextlib.contextmanager
+        def failing_scan():
+            def entries():
+                if isinstance(error, PermissionError):
+                    yield SimpleNamespace(name=artifact.name)
+                raise error
+
+            yield entries()
+
+        def scandir(path):
+            if path != str(target.parent):
+                return real_scandir(path)
+            if during_open:
+                raise error
+            return failing_scan()
+
+        with patch.object(mirror.os, 'scandir', side_effect=scandir):
+            result = mirror.recover(self.ws, self.project)
+
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(json.loads(journal.read_text(encoding='utf-8'))['state'], 'RECOVERY_REQUIRED')
+        self.assertEqual(artifact.read_bytes(), b'{"old":true}')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+        artifact.unlink()
+        self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
+        self.assertEqual(self.state_snapshot(), before)
+
+    def test_recovery_fails_closed_when_scandir_open_is_denied(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(PermissionError(), during_open=True)
+
+    def test_recovery_fails_closed_when_scandir_open_loses_parent(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(FileNotFoundError(), during_open=True)
+
+    def test_recovery_fails_closed_when_scandir_iteration_is_denied(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(PermissionError())
+
+    def test_recovery_fails_closed_when_scandir_iteration_loses_parent(self):
+        self._assert_recovery_preserves_artifact_on_scan_error(FileNotFoundError())
+
+    def test_recovery_preserves_case_differing_artifact(self):
+        _, target, _, _ = self._apply_recovery_targets()
+        artifact = target.with_name(target.name.upper() + '.pbz-restore-' + 'a' * 32)
+        artifact.write_bytes(b'{"old":true}')
+
+        # Exercise case-insensitive normcase matching on POSIX too.
+        normcase = contextlib.nullcontext() if os.name == 'nt' else patch.object(
+            mirror.os.path, 'normcase', side_effect=str.casefold)
+        with normcase:
+            result = mirror.recover(self.ws, self.project)
+
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(artifact.read_bytes(), b'{"old":true}')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def test_restore_quarantine_preserves_replacement_after_link(self):
+        quarantine = self.root / 'quarantine'
+        target = self.root / 'target'
+        quarantine.write_bytes(b'quarantined')
+        real_link = os.link
+
+        def link_then_replace(source, destination):
+            real_link(source, destination)
+            destination.unlink()
+            destination.write_bytes(b'external')
+
+        with patch.object(mirror.os, 'link', side_effect=link_then_replace):
+            self.assertIs(mirror._restore_quarantine(quarantine, target), False)
+
+        self.assertEqual(quarantine.read_bytes(), b'quarantined')
+        self.assertEqual(target.read_bytes(), b'external')
+
+    def test_restore_quarantine_preserves_link_when_lstat_fails(self):
+        quarantine = self.root / 'quarantine'
+        target = self.root / 'target'
+        quarantine.write_bytes(b'quarantined')
+        real_lstat = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path in (target, quarantine):
+                raise OSError('synthetic verification fault')
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(mirror.os, 'lstat', side_effect=lstat):
+            self.assertIs(mirror._restore_quarantine(quarantine, target), False)
+
+        self.assertEqual(quarantine.read_bytes(), b'quarantined')
+        self.assertEqual(target.read_bytes(), b'quarantined')
+        self.assertTrue(target.samefile(quarantine))
+
+    def test_restore_quarantine_never_overwrites(self):
+        quarantine = self.root / 'quarantine'
+        target = self.root / 'target'
+        quarantine.write_bytes(b'quarantined')
+        target.write_bytes(b'external')
+
+        self.assertIs(mirror._restore_quarantine(quarantine, target), False)
+        self.assertEqual(quarantine.read_bytes(), b'quarantined')
+        self.assertEqual(target.read_bytes(), b'external')
+
+        target.unlink()
+        self.assertIs(mirror._restore_quarantine(quarantine, target), True)
+        self.assertEqual(target.read_bytes(), b'quarantined')
+        self.assertFalse(quarantine.exists())
+
     def test_partial_commit_rolls_back_without_losing_mirror_edits(self):
         before = self.state_snapshot()
         original = mirror.write_text
