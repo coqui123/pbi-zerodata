@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -332,6 +333,181 @@ class _ChecksHarness:
     @staticmethod
     def _target(expr):
         return checks._h(checks._norm_expr(expr))
+
+
+# A-checks-12: mirror validation and Desktop discovery precede charging.
+class CheckPreflightTests(_ChecksHarness, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.state = Path(self.private) / "state.json"
+        self.spec = {"checks": [self._nonblank("[Total] + 98765")]}
+        self.budgets = {}
+        for name, seam in {
+            "policy": patch.object(checks.policy_mod, "load", return_value={"budgets": self.budgets}),
+            "port": patch.object(checks.desktop, "require_port", return_value=1234),
+            "engine": patch.object(checks, "engine_call", return_value={
+                "ok": True, "checks": [{"id": "a", "status": "PASS"}]}),
+            "spend": patch.object(checks, "spend", wraps=checks.spend),
+            "key": patch.object(checks.dpapi, "load_key", return_value=b"k" * 32),
+        }.items():
+            setattr(self, name, seam.start())
+            self.addCleanup(seam.stop)
+
+    def _check(self):
+        return checks.run_checks(self.ws, self.project, self.spec)
+
+    def _probe(self, table="Sales"):
+        return checks.probe(self.ws, self.project, table, None)
+
+    def _desktop_down(self, code="ENGINE_UNAVAILABLE"):
+        self.port.side_effect = PbzError(code)
+
+    def test_probe_desktop_failure_does_not_spend(self):
+        self._desktop_down()
+        before = self.state.read_bytes()
+        with self.assertRaises(PbzError) as caught:
+            self._probe()
+        self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+        with self.subTest("state"):
+            self.assertEqual(self.state.read_bytes(), before)
+        self.spend.assert_not_called()
+
+    def test_probe_missing_mirror_table_does_not_spend(self):
+        before = self.state.read_bytes()
+        with self.assertRaises(PbzError) as caught:
+            self._probe("Missing")
+        self.assertEqual(caught.exception.code, "NOT_FOUND")
+        with self.subTest("spend"):
+            self.spend.assert_not_called()
+        with self.subTest("state"):
+            self.assertEqual(self.state.read_bytes(), before)
+        self.port.assert_not_called()
+
+    def test_probe_desktop_failure_precedes_exhausted_budget(self):
+        self.budgets["probes_per_day"] = 0
+        self._desktop_down()
+        with self.assertRaises(PbzError) as caught:
+            self._probe()
+        self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+        self.spend.assert_not_called()
+
+    def test_probe_budget_response_preserves_shape(self):
+        self.budgets["probes_per_day"] = 0
+        before = self.state.read_bytes()
+        self.assertEqual(self._probe(), {
+            "verb": "probe", "status": "BUDGET",
+            "note": "daily probe budget reached; the user can reset it",
+        })
+        self.engine.assert_not_called()
+        self.assertEqual(self.state.read_bytes(), before)
+        self.port.assert_called_once_with(self.project)
+
+    def test_desktop_errors_leave_existing_state_byte_identical(self):
+        for code in ("ENGINE_UNAVAILABLE", "ENGINE_MISMATCH"):
+            with self.subTest(code=code):
+                self._seed_state(authored=[self._target("42")])
+                before = self.state.read_bytes()
+                self._desktop_down(code)
+                with self.assertRaises(PbzError) as caught:
+                    self._check()
+                self.assertEqual(caught.exception.code, code)
+                self.engine.assert_not_called()
+                self.assertEqual(self.state.read_bytes(), before)
+
+    def test_desktop_failure_does_not_create_absent_state(self):
+        self.state.unlink()
+        self._desktop_down()
+        with self.assertRaises(PbzError) as caught:
+            self._check()
+        self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+        self.assertFalse(self.state.exists(), "Desktop preflight created state.json")
+
+    def test_mixed_local_and_engine_batch_fails_before_charging(self):
+        self.spec["checks"].insert(0, {"id": "local", "kind": "perf", "query": "EVALUATE {1}"})
+        self._desktop_down()
+        before = self.state.read_bytes()
+        with patch.object(checks, "_perf_check", return_value={"id": "local", "status": "PASS"}):
+            with self.assertRaises(PbzError) as caught:
+                self._check()
+        self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+        self.engine.assert_not_called()
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_local_only_batch_does_not_discover_desktop(self):
+        self.spec = {"checks": [{"id": "local", "kind": "perf", "query": "EVALUATE {1}"}]}
+        local = {"id": "local", "status": "PASS"}
+        self._desktop_down()
+        with patch.object(checks, "_perf_check", return_value=local):
+            self.assertEqual(self._check()["results"], [local])
+        self.port.assert_not_called()
+        self.engine.assert_not_called()
+
+    def test_potentially_bound_batch_with_local_outcome_still_discovers_desktop(self):
+        # Unknown kinds fail spec validation. These valid kinds reach local
+        # HUMAN_ONLY and unknown-token outcomes under the baseline ordering.
+        self._desktop_down()
+        for check in ({"id": "a", "kind": "rls", "expect": "EMPTY"},
+                      self._nonblank('"«missing#1»"')):
+            with self.subTest(kind=check["kind"]):
+                self.spec = {"checks": [check]}
+                with patch.object(checks, "_human_terminal", return_value=False):
+                    with self.assertRaises(PbzError) as caught:
+                        self._check()
+                self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+                self.engine.assert_not_called()
+
+    def test_desktop_failure_precedes_exhausted_check_budget(self):
+        self.budgets["session_checks"] = 0
+        self._desktop_down()
+        with self.assertRaises(PbzError) as caught:
+            self._check()
+        self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+        self.engine.assert_not_called()
+
+    def test_success_charges_once_and_reuses_port(self):
+        self.assertEqual(self._status(self._check()), "PASS")
+        self.port.assert_called_once_with(self.project)
+        self.engine.assert_called_once()
+        verb, request = self.engine.call_args.args
+        self.assertEqual(verb, "check")
+        self.assertEqual(request["port"], 1234)
+        state = json.loads(self.state.read_bytes())
+        self.assertEqual(state["checks"], 1)
+        self.assertEqual(state["per_target"], {self._target("[Total] + 98765"): 1})
+
+    # T14-10: exhaustion controls.
+    def test_one_check_budget_refuses_second_check_without_charging(self):
+        self.budgets["session_checks"] = 1
+        self.assertEqual(self._status(self._check()), "PASS")
+        before = self.state.read_bytes()
+        self.assertEqual(json.loads(before)["checks"], 1)
+        self.assertEqual(self._status(self._check()), "BUDGET")
+        self.engine.assert_called_once()
+        self.assertEqual(self.engine.call_args.args[0], "check")
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_zero_check_budget_refuses_first_check_without_charging(self):
+        self.budgets["session_checks"] = 0
+        self.assertEqual(self._status(self._check()), "BUDGET")
+        self.engine.assert_not_called()
+        state = json.loads(self.state.read_bytes())
+        self.assertEqual(state["checks"], 0)
+        self.assertEqual(state["per_target"], {})
+        self.assertFalse(any(state["ledger"]["constants"].values()))
+
+    def test_exhausted_check_budget_still_discovers_desktop(self):
+        # A-checks-12 / T14-10: discovery runs even when no check can be sent.
+        for limit in (0, 1):
+            with self.subTest(session_checks=limit):
+                self._seed_state()
+                self.port.reset_mock()
+                self.engine.reset_mock()
+                self.budgets["session_checks"] = limit
+                if limit:
+                    self.assertEqual(self._status(self._check()), "PASS")
+                self.assertEqual(self._status(self._check()), "BUDGET")
+                self.assertEqual(self.engine.call_count, limit)
+                self.assertEqual(self.port.call_count, limit + 1)
 
 
 class LoadOnceTests(_ChecksHarness, unittest.TestCase):
