@@ -19,6 +19,228 @@ void Check(string name, bool ok, string detail = "")
     if (!ok) failures++;
 }
 
+#if PKG_T4_04_SPLIT2
+const BindingFlags seams = BindingFlags.Static | BindingFlags.NonPublic;
+const string budgetMessage = "candidate folder exceeds snapshot budget";
+
+// E05-9: Run owns snapshot cleanup. The copy seam also takes a real cancellation token.
+{
+    var limits = typeof(TmdlValidate).GetField("CopyLimitsForTests", seams);
+    var during = typeof(TmdlValidate).GetField("DuringCopyFileForTests", seams);
+    var beforeInventory = typeof(TmdlValidate).GetField("BeforeInventoryForTests", seams)!;
+    var copy = typeof(TmdlValidate).GetMethod("CopyTree", seams, null,
+        new[] { typeof(string), typeof(string), typeof(CancellationToken) }, null);
+    Check("E05-9 copy limit hook exists", limits != null);
+    Check("E05-9 copy chunk hook exists", during != null);
+    Check("E05-9 cancellable CopyTree entry point exists", copy != null);
+
+    if (limits != null && during != null)
+    {
+        void Snapshot(string label, (int, int, long, int) budget, Action<string> arrange,
+            Func<Exception?, bool> expected, Action<string>? onChunk = null)
+        {
+            var root = Directory.CreateTempSubdirectory("pbz-copy-budget-");
+            try
+            {
+                string folder = root.CreateSubdirectory("candidate").FullName;
+                string scratch = root.CreateSubdirectory("private").FullName;
+                arrange(folder);
+                var req = Req.Parse(new JsonObject
+                {
+                    ["folder"] = folder, ["private_dir"] = scratch
+                }.ToJsonString());
+                var ctx = new Ctx("tmdl-validate");
+                ctx.Init(req);
+                bool reachedInventory = false;
+                limits.SetValue(null, budget);
+                during.SetValue(null, onChunk);
+                beforeInventory.SetValue(null, (Action)(() => reachedInventory = true));
+                Exception? error = null;
+                try { TmdlValidate.Run(req, ctx); }
+                catch (Exception ex) { error = ex; }
+                Check("E05-9 " + label, expected(error) && reachedInventory == (error == null),
+                    error?.GetType().Name ?? "");
+                Check("E05-9 " + label + " cleans snapshot and owner marker",
+                    !Directory.EnumerateFileSystemEntries(scratch, "tmdl-validate-*").Any());
+            }
+            finally
+            {
+                beforeInventory.SetValue(null, null);
+                during.SetValue(null, null);
+                limits.SetValue(null, null);
+                root.Delete(recursive: true);
+            }
+        }
+
+        bool Refused(Exception? ex) => ex is BadRequestException && ex.Message == budgetMessage;
+        foreach (bool over in new[] { false, true })
+        {
+            int extra = over ? 1 : 0;
+            string edge = over ? "one over" : "exact limit";
+            Func<Exception?, bool> expected = over ? Refused : ex => ex == null;
+            Snapshot("entries " + edge, (1, 10, 1024, 5), folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "ignored.txt"), "");
+                if (over) Directory.CreateDirectory(Path.Combine(folder, "empty"));
+            }, expected);
+            Snapshot("files " + edge, (10, 1, 1024, 5), folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "first.tmdl"), "");
+                if (over) File.WriteAllText(Path.Combine(folder, "second.tmdl"), "");
+            }, expected);
+            Snapshot("bytes " + edge, (10, 10, 4, 5), folder =>
+            {
+                File.WriteAllBytes(Path.Combine(folder, "first.tmdl"), new byte[2]);
+                File.WriteAllBytes(Path.Combine(folder, "second.tmdl"), new byte[2 + extra]);
+            }, expected);
+            Snapshot("depth " + edge, (10, 10, 1024, 0), folder =>
+            {
+                if (over) Directory.CreateDirectory(Path.Combine(folder, "child"));
+            }, expected);
+        }
+
+        const int chunk = 64 * 1024;
+        bool grew = false;
+        Snapshot("source grows across byte budget", (10, 10, chunk * 2, 5),
+            folder => File.WriteAllBytes(Path.Combine(folder, "sample.tmdl"), new byte[chunk * 2]),
+            ex => grew && Refused(ex), source =>
+            {
+                if (grew) return;
+                using var writer = new FileStream(source, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                writer.WriteByte(0);
+                grew = true;
+            });
+        Snapshot("copy cancellation propagates", (10, 10, chunk * 2, 5),
+            folder => File.WriteAllBytes(Path.Combine(folder, "sample.tmdl"), new byte[chunk * 2]),
+            ex => ex is OperationCanceledException, _ => throw new OperationCanceledException());
+
+        Snapshot("link refusal precedes entry budget", (0, 10, 1024, 5), folder =>
+        {
+            // A Windows junction exercises the reparse-point check without symlink privileges.
+            string target = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "target")).FullName;
+            using var command = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                "cmd.exe", $"/d /c mklink /J \"{Path.Combine(folder, "link")}\" \"{target}\"")
+                { UseShellExecute = false, RedirectStandardOutput = true })!;
+            command.StandardOutput.ReadToEnd();
+            command.WaitForExit();
+            if (command.ExitCode != 0) throw new IOException("could not create test junction");
+        }, ex => ex is EngineException { Class: ErrorClass.OTHER }
+            && ex.Message == "refusing to read through a link");
+
+        if (copy != null)
+        {
+            var root = Directory.CreateTempSubdirectory("pbz-copy-cancel-");
+            using var cancellation = new CancellationTokenSource();
+            try
+            {
+                string folder = root.CreateSubdirectory("candidate").FullName;
+                string destination = Path.Combine(root.FullName, "snapshot");
+                File.WriteAllBytes(Path.Combine(folder, "sample.tmdl"), new byte[chunk * 2]);
+                int callbacks = 0;
+                during.SetValue(null, (Action<string>)(_ => { callbacks++; cancellation.Cancel(); }));
+                Exception? error = null;
+                try { copy.Invoke(null, new object[] { folder, destination, cancellation.Token }); }
+                catch (TargetInvocationException ex) { error = ex.InnerException; }
+                Check("E05-9 cancellation stops the copy after the first chunk",
+                    error is OperationCanceledException && callbacks == 1
+                    && new FileInfo(Path.Combine(destination, "sample.tmdl")).Length == chunk);
+            }
+            finally
+            {
+                during.SetValue(null, null);
+                root.Delete(recursive: true);
+            }
+        }
+    }
+}
+
+// E08-15: exercise the existing internal ProbeColumn overload without a connection.
+{
+    var probe = typeof(Probe).GetMethod("ProbeColumn", seams, null,
+        new[] { typeof(string), typeof(string), typeof(bool), typeof(bool), typeof(bool), typeof(ColStats), typeof(bool) },
+        null);
+    Check("E08-15 ProbeColumn seam exists", probe != null);
+    if (probe != null)
+    {
+        JsonObject Column(ColStats stats, bool date = true, bool strict = false) =>
+            (JsonObject)probe.Invoke(null, new object[]
+            {
+                "Sample", date ? "dateTime" : "double", !date, date, false, stats, strict
+            })!;
+
+        foreach (var (span, bucket) in new[]
+        {
+            (1, "1"), (2, "2-5"), (5, "2-5"), (6, "6-10"), (10, "6-10"),
+            (11, "11-25"), (25, "11-25"), (26, "26-50"), (50, "26-50"), (51, "51+")
+        })
+        {
+            var stats = new ColStats { YearMin = 1900, YearMax = 1899 + span, Distinct = span };
+            Check($"E08-15 calendar span {span}", Column(stats)["year_span_bucket"]?.GetValue<string>() == bucket);
+        }
+
+        var sparse = new ColStats { YearMin = 1900, YearMax = 1950, Distinct = 2, Future = true, Negatives = true };
+        Check("E08-15 sparse years use calendar span",
+            Column(sparse)["year_span_bucket"]?.GetValue<string>() == "51+");
+        foreach (var (label, stats) in new[]
+        {
+            ("no years", new ColStats { Distinct = 1 }),
+            ("all null", new ColStats { Blanks = 4 }),
+            ("inverted years", new ColStats { YearMin = 2020, YearMax = 2019 }),
+            ("partial years", new ColStats { YearMin = 2020 })
+        })
+            Check("E08-15 " + label, Column(stats)["year_span_bucket"]?.GetValue<string>() == "none");
+
+        Check("E08-15 non-date omits year span", !Column(sparse, date: false).ContainsKey("year_span_bucket"));
+        Check("E08-15 strict omits year span", !Column(sparse, strict: true).ContainsKey("year_span_bucket"));
+        foreach (bool strict in new[] { false, true })
+        foreach (bool flag in new[] { false, true })
+        {
+            var stats = new ColStats { YearMin = 2020, YearMax = 2020, Future = flag, Negatives = flag };
+            Check($"E08-15 date boolean strict={strict} value={flag}",
+                Column(stats, strict: strict)["has_future_dates"]?.GetValue<bool>() == flag);
+            Check($"E08-15 numeric boolean strict={strict} value={flag}",
+                Column(stats, date: false, strict: strict)["has_negatives"]?.GetValue<bool>() == flag);
+        }
+    }
+}
+
+// A-tokens-4: mirror the Python identifier-token vectors and pin exact numeric limits.
+{
+    var isId = typeof(ValueIndex).GetMethod("IsIdColumn", seams, null, new[] { typeof(string) }, null);
+    Check("A-tokens-4 IsIdColumn seam exists", isId != null);
+    if (isId != null)
+        foreach (var (name, expected) in new[]
+        {
+            ("CustomerID", true), ("Order Number", true), ("Project No", true), ("No", true),
+            ("ID", true), ("KeyValue", true), ("YesorNo", false), ("OrderNo", false),
+            ("Amount", false), ("Monkey", false)
+        })
+            Check("A-tokens-4 identifier column " + name, Equals(isId.Invoke(null, new object[] { name }), expected));
+
+    var canonical = typeof(ValueIndex).GetMethod("TryCanonicalNumericId", seams, null,
+        new[] { typeof(object), typeof(int), typeof(string).MakeByRefType() }, null);
+    Check("A-tokens-4 numeric canonicalization seam exists", canonical != null);
+    if (canonical != null)
+        foreach (var (label, value, dataType, expected) in new (string, object?, int, string?)[]
+        {
+            ("integer", 123456L, 6, "123456"),
+            ("long exact limit", 9007199254740992L, 6, "9007199254740992"),
+            ("long over limit", 9007199254740993L, 6, null),
+            ("double exact limit", 9007199254740991d, 8, "9007199254740991"),
+            ("double over limit", 9007199254740992d, 8, null),
+            ("fraction", 123456.5d, 8, null),
+            ("negative", -123456L, 6, null),
+            ("null", null, 6, null),
+            ("NaN", double.NaN, 8, null)
+        })
+        {
+            object?[] arguments = { value, dataType, null };
+            bool accepted = (bool)canonical.Invoke(null, arguments)!;
+            Check("A-tokens-4 numeric " + label, accepted == (expected != null)
+                && (!accepted || Equals(arguments[2], expected)));
+        }
+}
+#else
 string[] Row(string obj, string refObj) =>
     new[] { "MEASURE", "Sales", obj, "COLUMN", "Sales", refObj };
 
@@ -946,9 +1168,12 @@ long Allocated(Action run)
     Check("E11-5 default budget capture stays complete", normalHits.Count == 101 && !normalIncomplete);
 }
 
+#endif
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
+#if !PKG_T4_04_SPLIT2
 #if T305_SEAMS
 sealed record T305Named(string? Name, bool Private = false);
 #endif
@@ -987,4 +1212,5 @@ namespace PbzEngine
         public EngineException(ErrorClass cls, string message, Exception? inner = null) : base(message, inner) { Class = cls; }
     }
 }
+#endif
 #endif
