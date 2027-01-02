@@ -28,4 +28,29 @@ public static class ProvenanceVerdict
         string coverage = anyPartition && !anyEmptyTable && !unknown ? "COMPLETE" : "PARTIAL";
         return (refresh, coverage);
     }
+
+    public static (string State, string? Reason, string? RefreshedUtc) Classify(
+        DateTime? refreshed, DateTime nowUtc, int limitHours)
+    {
+        if (nowUtc.Kind != DateTimeKind.Utc)
+            throw new ArgumentException("Expected a UTC timestamp.", nameof(nowUtc));
+        if (!refreshed.HasValue)
+            return ("UNKNOWN", "MISSING_TIMESTAMP", null);
+
+        var timestamp = refreshed.Value;
+        if (timestamp <= DateTime.MinValue)
+            return ("UNKNOWN", "MIN_VALUE_TIMESTAMP", null);
+
+        var utc = timestamp.Kind switch
+        {
+            DateTimeKind.Unspecified => DateTime.SpecifyKind(timestamp, DateTimeKind.Utc),
+            DateTimeKind.Local => timestamp.ToUniversalTime(),
+            _ => timestamp
+        };
+        var refreshedUtc = utc.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        if (utc > nowUtc)
+            return ("UNKNOWN", "FUTURE_TIMESTAMP", refreshedUtc);
+
+        return ((nowUtc - utc) <= TimeSpan.FromHours(limitHours) ? "FRESH" : "STALE", null, refreshedUtc);
+    }
 }
