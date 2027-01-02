@@ -977,6 +977,41 @@ long Allocated(Action run)
         Req.Parse("{}").Bool("state_summary") == null);
 }
 
+// PKG-T4-05 E10-4: Classify provenance timestamps at the freshness boundary.
+{
+    var nowUtc = new DateTime(2027, 1, 2, 12, 0, 0, DateTimeKind.Utc);
+    const int limitHours = 24;
+
+    void CheckVerdict(string name, DateTime? refreshed, string expectedState, string? expectedReason, DateTime? expectedUtc)
+    {
+        var verdict = ProvenanceVerdict.Classify(refreshed, nowUtc, limitHours);
+        Check(name, verdict.State == expectedState && verdict.Reason == expectedReason
+            && verdict.RefreshedUtc == expectedUtc?.ToString("O", CultureInfo.InvariantCulture));
+    }
+
+    CheckVerdict("E10-4 absent timestamp", null, "UNKNOWN", "MISSING_TIMESTAMP", null);
+    CheckVerdict("E10-4 minimum timestamp", DateTime.MinValue, "UNKNOWN", "MIN_VALUE_TIMESTAMP", null);
+
+    var future = nowUtc.AddHours(1);
+    CheckVerdict("E10-4 future timestamp", future, "UNKNOWN", "FUTURE_TIMESTAMP", future);
+
+    var atLimit = nowUtc.AddHours(-limitHours);
+    CheckVerdict("E10-4 timestamp at the freshness limit", atLimit, "FRESH", null, atLimit);
+    var pastLimit = atLimit.AddSeconds(-1);
+    CheckVerdict("E10-4 timestamp one second past the freshness limit", pastLimit, "STALE", null, pastLimit);
+
+    var recentUtc = nowUtc.AddHours(-1);
+    CheckVerdict("E10-4 unspecified timestamp is interpreted as UTC",
+        DateTime.SpecifyKind(recentUtc, DateTimeKind.Unspecified), "FRESH", null, recentUtc);
+    Check("E10-4 local timestamp is fresh (characterization)",
+        ProvenanceVerdict.Classify(recentUtc.ToLocalTime(), nowUtc, limitHours).State == "FRESH");
+
+    bool rejectedUnspecifiedNow = false;
+    try { ProvenanceVerdict.Classify(recentUtc, DateTime.SpecifyKind(nowUtc, DateTimeKind.Unspecified), limitHours); }
+    catch (ArgumentException) { rejectedUnspecifiedNow = true; }
+    Check("E10-4 rejects an unspecified clock kind", rejectedUnspecifiedNow);
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
