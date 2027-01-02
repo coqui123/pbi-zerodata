@@ -946,6 +946,37 @@ long Allocated(Action run)
     Check("E11-5 default budget capture stays complete", normalHits.Count == 101 && !normalIncomplete);
 }
 
+// PKG-T4-05 E14-5: Indexed StrList errors and request accessor controls.
+{
+    void CheckBadRequest(string name, Action read, string expected)
+    {
+        string? actual = null;
+        try { read(); }
+        catch (BadRequestException ex) { actual = ex.Message; }
+        Check(name, actual == expected, $"got {actual ?? "accepted"}, expected {expected}");
+    }
+
+    CheckBadRequest("E14-5 StrList rejects a number at index 2",
+        () => J.StrList(Req.Parse("""{"names":["a","b",3]}""").Obj, "names"), "names[2] must be a string");
+    CheckBadRequest("E14-5 StrList rejects a number at index 0",
+        () => J.StrList(Req.Parse("""{"names":[3]}""").Obj, "names"), "names[0] must be a string");
+    CheckBadRequest("E14-5 StrList rejects a top-level number",
+        () => J.StrList(Req.Parse("""{"names":3}""").Obj, "names"), "names must be an array");
+    Check("E14-5 StrList returns both strings in order",
+        J.StrList(Req.Parse("""{"names":["a","b"]}""").Obj, "names")?.SequenceEqual(new[] { "a", "b" }) == true);
+    Check("E14-5 StrList accepts a single string",
+        J.StrList(Req.Parse("""{"names":"a"}""").Obj, "names")?.SequenceEqual(new[] { "a" }) == true);
+    Check("E14-5 StrList returns null for an absent field",
+        J.StrList(Req.Parse("{}").Obj, "names") == null);
+
+    CheckBadRequest("E14-5 Req.Bool rejects a string",
+        () => Req.Parse("""{"state_summary":"yes"}""").Bool("state_summary"), "state_summary must be a boolean");
+    Check("E14-5 Req.Bool returns true",
+        Req.Parse("""{"state_summary":true}""").Bool("state_summary") == true);
+    Check("E14-5 Req.Bool returns null for an absent field",
+        Req.Parse("{}").Bool("state_summary") == null);
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
