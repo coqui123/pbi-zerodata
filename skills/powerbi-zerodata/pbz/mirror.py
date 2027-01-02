@@ -915,6 +915,13 @@ def _journal_ok(journal) -> bool:
                 return False
         if "backup" in entry and not isinstance(entry["backup"], str):
             return False
+        install_temps = entry.get("install_temps", [])
+        prefix = path.replace("\\", "/").rsplit("/", 1)[-1] + ".pbz-restore-"
+        if not isinstance(install_temps, list) or any(
+                not isinstance(item, dict) or not _restore_artifact_name(item.get("name"), prefix)
+                or type(item.get("dev")) is not int or type(item.get("ino")) is not int
+                for item in install_temps):
+            return False
         if mirror_edit:
             if "data" not in entry:
                 return False
@@ -1037,15 +1044,67 @@ def _begin_transaction(ws, project, stamp, targets, authorized_before: dict | No
     return directory, journal
 
 
-def _install_before_image(target, content):
+def _install_temp_matches(path, identity):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return (stat.S_ISREG(info.st_mode)
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and info.st_ino != 0
+            and (info.st_dev, info.st_ino) == identity)
+
+
+def _install_before_image(target, content, directory, journal, entry):
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
+    for _ in range(8):
+        temp = target + ".pbz-restore-" + uuid.uuid4().hex
+        try:
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError("restore temp candidates already exist")
+
+    identity = None
+    try:
+        try:
+            info = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+            entry.setdefault("install_temps", []).append(
+                {"name": os.path.basename(temp), "dev": info.st_dev, "ino": info.st_ino})
+            _journal_save(directory, journal)
+            if not _install_temp_matches(temp, identity):
+                return False
+            with os.fdopen(fd, "wb", closefd=False) as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            os.close(fd)
+        if not _install_temp_matches(temp, identity):
+            return False
+        os.link(temp, target)
+    except (OSError, PbzError):
+        if identity is not None and _install_temp_matches(temp, identity):
+            os.unlink(temp)
+        raise
+
+    # A replacement can be linked in the race after the last check.
+    if not _install_temp_matches(target, identity):
+        return False
+    if not _install_temp_matches(temp, identity):
+        return False
+    os.unlink(temp)
+    return True
+
+
+def _restore_artifact_name(name, prefix):
+    return (isinstance(name, str) and name.startswith(prefix) and len(name) == len(prefix) + 32
+            and all(char in "0123456789abcdef" for char in name[len(prefix):]))
 
 
 def _restore_quarantine(quarantine, target) -> bool:
@@ -1128,11 +1187,11 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                     with open(os.path.join(directory, "before", entry["backup"]), "rb") as f:
                         content = f.read()
                     try:
-                        _install_before_image(target, content)
+                        installed = _install_before_image(target, content, directory, journal, entry)
                     except FileExistsError:
                         pass
                     else:
-                        restored = file_sha(target) == entry["before"]
+                        restored = installed and file_sha(target) == entry["before"]
             else:
                 if file_sha(quarantine) != current:
                     # Preserve a save captured between the ownership read and rename.
@@ -1140,7 +1199,7 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                     try:
                         with open(quarantine, "rb") as f:
                             captured_bytes = f.read()
-                        _install_before_image(target, captured_bytes)
+                        _install_before_image(target, captured_bytes, directory, journal, entry)
                     except OSError:
                         try:
                             _restore_quarantine(quarantine, target)
@@ -1154,7 +1213,7 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                     with open(os.path.join(directory, "before", entry["backup"]), "rb") as f:
                         content = f.read()
                     try:
-                        _install_before_image(target, content)
+                        installed = _install_before_image(target, content, directory, journal, entry)
                     except FileExistsError:
                         # An editor recreated the target after the rename; the
                         # conflict path below retains the quarantine.
@@ -1166,7 +1225,7 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                             pass
                         raise
                     else:
-                        if file_sha(quarantine) == current:
+                        if installed and file_sha(quarantine) == current:
                             os.remove(quarantine)
                             restored = file_sha(target) == entry["before"]
             if not restored:
@@ -1180,9 +1239,11 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
         prefix = basename + ".pbz-restore-"
         if isinstance(recorded, list):
             for name in recorded:
-                if isinstance(name, str) and name.startswith(prefix) and len(name) == len(prefix) + 32 \
-                        and all(char in "0123456789abcdef" for char in name[len(prefix):]):
+                if _restore_artifact_name(name, prefix):
                     owned_names.add(name)
+        install_temps = {}
+        for item in entry.get("install_temps", []):
+            install_temps.setdefault(item["name"], set()).add((item["dev"], item["ino"]))
         artifacts = []
         scan_failed = False
         normalized_prefix = os.path.normcase(prefix)
@@ -1202,6 +1263,12 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                 continue
             if not stat.S_ISREG(info.st_mode) or _reparse_link(artifact):
                 unowned = True
+                continue
+            if name in install_temps:
+                if any(_install_temp_matches(artifact, identity) for identity in install_temps[name]):
+                    os.unlink(artifact)
+                else:
+                    unowned = True
                 continue
             digest = file_sha(artifact)
             if digest is None:

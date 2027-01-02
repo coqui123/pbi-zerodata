@@ -580,10 +580,10 @@ class RecoveryHonestyTests(unittest.TestCase):
                     handle.write(first_editor)
             return real_rename(source, destination, *args, **kwargs)
 
-        def install_with_second_save(path, content):
+        def install_with_second_save(path, content, *args):
             with open(target, "wb") as handle:
                 handle.write(second_editor)
-            return real_install(path, content)
+            return real_install(path, content, *args)
 
         with patch.object(os, "rename", rename), patch.object(
                 mirror, "_install_before_image", side_effect=install_with_second_save) as attempted:
@@ -616,10 +616,10 @@ class RecoveryHonestyTests(unittest.TestCase):
                     handle.write(first_editor)
             return real_rename(source, destination, *args, **kwargs)
 
-        def install_with_second_save(path, content):
+        def install_with_second_save(path, content, *args):
             with open(target, "wb") as handle:
                 handle.write(second_editor)
-            return real_install(path, content)
+            return real_install(path, content, *args)
 
         with patch.object(mirror.desktop, "find_instance", return_value=None):
             with patch.object(os, "rename", rename_with_first_save), patch.object(
@@ -668,13 +668,13 @@ class RecoveryHonestyTests(unittest.TestCase):
             return real_rename(source, destination, *args, **kwargs)
 
         with open(target, "r+b") as editor_handle:
-            def install_with_open_editor_save(path, content):
+            def install_with_open_editor_save(path, content, *args):
                 editor_handle.seek(0)
                 editor_handle.write(newest_editor)
                 editor_handle.truncate()
                 editor_handle.flush()
                 editor_handle.close()
-                return real_install(path, content)
+                return real_install(path, content, *args)
 
             with patch.object(os, "rename", rename), patch.object(
                     mirror, "_install_before_image",
@@ -707,7 +707,7 @@ class RecoveryHonestyTests(unittest.TestCase):
                     [("workspace", rel, None)])
                 os.remove(target)
 
-                def install_with_editor(path, content):
+                def install_with_editor(path, content, *args):
                     if racing:
                         with open(path, "wb") as handle:
                             handle.write(editor)
