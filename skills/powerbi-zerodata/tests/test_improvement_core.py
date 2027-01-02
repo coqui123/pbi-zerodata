@@ -712,6 +712,64 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue((directory / 'journal.json').is_file())
         self.assertTrue(mirror.pending_recovery(self.ws, self.project))
 
+    def _stage_restored_with_quarantine(self):
+        directory, project_file, _, new = self._apply_recovery_targets()
+        real_remove = os.remove
+        blocked = []
+
+        def block_quarantine_remove(path, *args, **kwargs):
+            if '.pbz-restore-' in str(path) and not blocked:
+                blocked.append(Path(path))
+                raise OSError('synthetic quarantine removal fault')
+            return real_remove(path, *args, **kwargs)
+
+        with patch.object(mirror.os, 'remove', side_effect=block_quarantine_remove):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(len(blocked), 1)
+        quarantine = blocked[0]
+        target = quarantine.with_name(quarantine.name.split('.pbz-restore-')[0])
+        return directory, target, quarantine, new
+
+    def test_recovery_cleanup_target_modified_before_quarantine_removal(self):
+        directory, target, quarantine, new = self._stage_restored_with_quarantine()
+        external = b'{"external":true}'
+        real_scandir = os.scandir
+
+        def modify_during_scan(path):
+            if os.path.normpath(str(path)) == os.path.normpath(str(target.parent)):
+                target.write_bytes(external)
+            return real_scandir(path)
+
+        with patch.object(mirror.os, 'scandir', side_effect=modify_during_scan):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(target.read_bytes(), external)
+        self.assertEqual(quarantine.read_bytes(), new)
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def test_recovery_cleanup_target_modified_after_quarantine_removal(self):
+        directory, target, quarantine, new = self._stage_restored_with_quarantine()
+        external = b'{"external":true}'
+        real_unlink = os.unlink
+
+        def modify_after_unlink(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            if Path(path) == quarantine:
+                target.write_bytes(external)
+            return result
+
+        with patch.object(mirror.os, 'unlink', side_effect=modify_after_unlink):
+            result = mirror.recover(self.ws, self.project)
+        self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
+        self.assertEqual(result['transactions'][0]['result'], 'RECOVERY_CONFLICT')
+        self.assertEqual(target.read_bytes(), external)
+        self.assertFalse(quarantine.exists())
+        self.assertTrue((directory / 'journal.json').is_file())
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
     def test_recovery_preserves_unrecorded_matching_artifact(self):
         before = self.state_snapshot()
         _, project_file, _, _ = self._apply_recovery_targets()

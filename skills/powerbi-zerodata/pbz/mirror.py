@@ -1256,6 +1256,12 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
             artifacts = []
             scan_failed = True
         unowned = scan_failed
+
+        def target_restored():
+            if entry["before"] is None:
+                return not os.path.lexists(target)
+            return file_sha(target) == entry["before"]
+
         for name in artifacts:
             artifact = os.path.join(parent, name)
             try:
@@ -1267,7 +1273,12 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                 continue
             if name in install_temps:
                 if any(_install_temp_matches(artifact, identity) for identity in install_temps[name]):
+                    if not target_restored():
+                        unowned = True
+                        continue
                     os.unlink(artifact)
+                    if not target_restored():
+                        unowned = True
                 else:
                     unowned = True
                 continue
@@ -1275,7 +1286,12 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
             if digest is None:
                 continue
             if name in owned_names and digest in (entry["before"], entry["after"]):
+                if not target_restored():
+                    unowned = True
+                    continue
                 os.unlink(artifact)
+                if not target_restored():
+                    unowned = True
             else:
                 unowned = True
         if unowned:
