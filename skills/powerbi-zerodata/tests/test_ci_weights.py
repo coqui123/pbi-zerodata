@@ -315,5 +315,80 @@ class CiWeightsTests(unittest.TestCase):
                 self.assertIn('offline_suites', stderr)
 
 
+# PKG-T4-05 R04-4: row exclusions and manifest suite status.
+class CiWeightsExclusionTests(unittest.TestCase):
+    def test_minimum_samples(self):
+        self.assertEqual(ci_weights.MIN_SAMPLES, 3)
+
+    def test_exclusion_report_counts_rows_and_classifies_manifest_suites(self):
+        reports = [
+            report('one', '0', a=1, b=2), report('one', '1', e=3),
+            report('two', '0', a=2, e=4), report('two', '1', b=3),
+            report('three', '0', a=3), report('three', '1', e=5),
+            report('four', '0', e=6),
+        ]
+        reports[0]['executed'].append(dict(id='c', seconds=9, launched=False))
+        reports[1]['executed'].append(dict(id='c', seconds=9, launched=True, exit_code=1))
+        reports[2]['executed'].append(
+            dict(id='c', seconds=9, launched=True, exit_code=0, source=None))
+        reports[3]['executed'].append(dict(id='z', seconds=9, launched=False))
+        suite_ids = ['a', 'b', 'c', 'd', 'e']
+
+        diagnostics = ci_weights.exclusion_report(reports, suite_ids)
+        reasons = diagnostics['excluded_by_reason']
+        statuses = diagnostics['suite_status']
+        self.assertEqual(reasons, dict(unlaunched=2, unsuccessful=1, source_attributed=1))
+        self.assertEqual(sum(reasons.values()), 4)  # 13 rows minus 9 eligible rows.
+        none_excluded = dict(unlaunched=0, unsuccessful=0, source_attributed=0)
+        self.assertEqual(statuses, {
+            'a': dict(status='measured', eligible_samples=3, excluded=none_excluded),
+            'b': dict(status='insufficient_eligible_samples', eligible_samples=2,
+                      excluded=none_excluded),
+            'c': dict(status='ineligible_observations', eligible_samples=0,
+                      excluded=dict(unlaunched=1, unsuccessful=1, source_attributed=1)),
+            'd': dict(status='no_observations', eligible_samples=0, excluded=none_excluded),
+            'e': dict(status='measured', eligible_samples=4, excluded=none_excluded),
+            'z': dict(status='ineligible_observations', eligible_samples=0,
+                      excluded=dict(unlaunched=1, unsuccessful=0, source_attributed=0)),
+        })
+        measured = {name for name, details in statuses.items() if details['status'] == 'measured'}
+        weighted = set(compute_weights(reports))
+        self.assertEqual(measured, weighted)
+        fallback = {name for name in suite_ids if statuses[name]['status'] in (
+            'insufficient_eligible_samples', 'ineligible_observations', 'no_observations')}
+        self.assertEqual(fallback, set(suite_ids) - weighted)
+
+    def test_exclusion_reason_precedence(self):
+        data = report('one', '0')
+        data['executed'].extend([
+            dict(id='a', seconds=9, launched=False, exit_code=1, source=None),
+            dict(id='b', seconds=9, launched=True, source=None),
+        ])
+        diagnostics = ci_weights.exclusion_report([data], ['a', 'b'])
+        unlaunched = dict(unlaunched=1, unsuccessful=0, source_attributed=0)
+        unsuccessful = dict(unlaunched=0, unsuccessful=1, source_attributed=0)
+        self.assertEqual(diagnostics['excluded_by_reason'],
+                         dict(unlaunched=1, unsuccessful=1, source_attributed=0))
+        self.assertEqual(diagnostics['suite_status'], {
+            'a': dict(status='ineligible_observations', eligible_samples=0, excluded=unlaunched),
+            'b': dict(status='ineligible_observations', eligible_samples=0, excluded=unsuccessful),
+        })
+
+    def test_aggregate_excluded_rows_formula(self):
+        reports = [report('one', '0', a=1), report('two', '1', a=2)]
+        reports[0]['executed'].extend([
+            dict(id='b', seconds=9, launched=False),
+            dict(id='c', seconds=9, launched=True, exit_code=1),
+        ])
+        reports[1]['executed'].extend([
+            dict(id='c', seconds=9, launched=True, exit_code=0, source=None),
+            dict(id='z', seconds=9, launched=False),
+        ])
+        total_rows = sum(len(data['executed']) for data in reports)
+        counts = ci_weights.sample_counts(reports)
+        self.assertEqual(counts, {'a': 2})
+        self.assertEqual(total_rows - sum(counts.values()), 4)
+
+
 if __name__ == '__main__':
     unittest.main()
