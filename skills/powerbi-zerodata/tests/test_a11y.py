@@ -412,6 +412,101 @@ class ParityAccessibilityTests(unittest.TestCase):
         style.run(ws, project, pg, ch["id"], sets=["container.title.fontColor=#000000", "container.title.background=#FFFFFF"])
         self.assertTrue("A11Y_LOW_CONTRAST" not in self.codes(ch["id"]), "black on white flagged")
 
+    # PKG-T4-04 A-a11y-5
+    def contrast_findings(self, visual, section, obj, props, *, container_bg=None):
+        path = self.path(visual)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        body = doc["visual"]
+        for name in ("objects", "visualContainerObjects"):
+            body[name] = {}
+        body[section][obj] = [{"properties": props}]
+        if container_bg is not None:
+            body["visualContainerObjects"]["background"] = [{"properties": container_bg}]
+        path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        return [f for f in a11y.audit(self.ws, self.project, self.pg)["findings"]
+                if f["visual"] == visual["id"] and f["code"] in
+                {"A11Y_LOW_CONTRAST", "A11Y_CONTRAST_UNVERIFIED"}]
+
+    def assert_contrast(self, findings, code, message=None):
+        self.assertEqual([f["code"] for f in findings], [code] if code else [], findings)
+        if code:
+            self.assertEqual(findings[0]["severity"], "info" if code == "A11Y_CONTRAST_UNVERIFIED" else "warning")
+        if message:
+            self.assertIn(message, findings[0]["message"])
+
+    def test_container_background_transparency(self):
+        for percent, bg, fg, code, message in (
+            (100, "#000000", "#000000", None, None),
+            (50, "#FFFFFF", "#777777", "A11Y_CONTRAST_UNVERIFIED", "50%"),
+            (0, "#FFFFFF", "#777777", "A11Y_LOW_CONTRAST", "4.48:1 (needs 4.5:1)"),
+            (-5, "#FFFFFF", "#777777", "A11Y_LOW_CONTRAST", "4.48:1 (needs 4.5:1)"),
+        ):
+            with self.subTest(percent=percent):
+                findings = self.contrast_findings(
+                    self.ch, "visualContainerObjects", "title",
+                    {"fontColor": lit(f"'{fg}'"), "fontSize": lit("10D")},
+                    container_bg={"color": lit(f"'{bg}'"), "show": lit("true"),
+                                  "transparency": lit(f"{percent}D")},
+                )
+                self.assert_contrast(findings, code, message)
+
+    def test_same_object_background_transparency(self):
+        low = "A11Y_LOW_CONTRAST"
+        unverified = "A11Y_CONTRAST_UNVERIFIED"
+        container = "visualContainerObjects"
+        card = author.add_visual(self.ws, self.project, "cardVisual", self.pg, ["[Total Sales]"],
+                                 pos="660,100,200,120")
+        for case, visual, section, obj, fg, background, extra, code in (
+            ("fillColor opaque", self.ch, container, "actionButtonSection", "textColor",
+             "fillColor", {"fillTransparency": lit("0D")}, low),
+            ("fillColor partial", self.ch, container, "actionButtonSection", "textColor",
+             "fillColor", {"fillTransparency": lit("50D")}, unverified),
+            ("fillColor invisible", self.ch, container, "actionButtonSection", "textColor",
+             "fillColor", {"fillTransparency": lit("100D")}, None),
+            ("fillColor falls through", self.ch, container, "actionButtonSection", "textColor",
+             "fillColor", {"fillTransparency": lit("100D"), "backgroundColor": lit("'#FFFFFF'")}, None),
+            ("backColor", self.tb, "objects", "columnHeaders", "fontColor",
+             "backColor", {"backTransparency": lit("50D")}, unverified),
+            ("fill", self.ch, "objects", "dataPoint", "defaultColor",
+             "fill", {"fillTransparency": lit("50D")}, unverified),
+            ("background invisible", self.ch, container, "title", "fontColor",
+             "background", {"transparency": lit("100D")}, None),
+            ("detailBackgroundColor", card, "objects", "referenceLabelDetail", "detailFontColor",
+             "detailBackgroundColor", {"detailTransparency": lit("50D")}, unverified),
+            ("themedBackground opaque", self.ch, container, "visualHeaderTooltip", "titleFontColor",
+             "themedBackground", {}, low),
+            ("themedBackground unknown", self.ch, container, "visualHeaderTooltip", "titleFontColor",
+             "themedBackground", {"transparency": lit("50D")}, unverified),
+            ("unclaimed backgroundTransparency", self.ch, container, "title", "fontColor",
+             "background", {"backgroundTransparency": lit("50D")}, unverified),
+            ("bare transparency wins", self.ch, container, "title", "fontColor",
+             "background", {"backgroundTransparency": lit("50D"), "transparency": lit("100D")}, None),
+            ("transparency claimed by fillColor", self.ch, container, "actionButtonSection", "textColor",
+             "backgroundColor", {"fillColor": lit("'#FFFFFF'"), "fillTransparency": lit("0D")}, low),
+            ("measure transparency", self.ch, container, "title", "fontColor", "background",
+             {"transparency": {"expr": {"Measure": {
+                 "Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total Sales",
+             }}}}, unverified),
+        ):
+            with self.subTest(case=case):
+                findings = self.contrast_findings(
+                    visual, section, obj, {fg: lit("'#000000'"), background: lit("'#000000'"), **extra},
+                )
+                self.assert_contrast(findings, code)
+
+    def test_invisible_background_falls_through_to_low_contrast(self):
+        for obj, props, container_bg in (
+            ("actionButtonSection", {"textColor": lit("'#000000'"), "fillColor": lit("'#FFFFFF'"),
+                                     "fillTransparency": lit("100D"), "backgroundColor": lit("'#000000'")}, None),
+            ("title", {"fontColor": lit("'#000000'"), "background": lit("'#FFFFFF'"),
+                       "transparency": lit("100D")}, {"color": lit("'#000000'"), "show": lit("true")}),
+        ):
+            with self.subTest(obj=obj):
+                findings = self.contrast_findings(
+                    self.ch, "visualContainerObjects", obj, props, container_bg=container_bg,
+                )
+                self.assert_contrast(findings, "A11Y_LOW_CONTRAST", "1.00:1 (needs 4.5:1)")
+
     def test_tab_order_flags_and_fix(self):
         ws, project, pg = self.ws, self.project, self.pg
         ch, card, tb, txt = self.ch, self.card, self.tb, self.txt
